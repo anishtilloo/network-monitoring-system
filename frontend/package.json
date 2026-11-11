@@ -1,0 +1,25 @@
+{
+  "name": "ems-web",
+  "version": "1.0.0",
+  "scripts": {
+    "dev": "nuxt dev",
+    "build": "nuxt build",
+    "preview": "nuxt preview",
+    "postinstall": "nuxt prepare",
+    "typecheck": "nuxt typecheck"
+  },
+  "dependencies": {
+    "echarts": "^6.1.0",
+    "leaflet": "^1.9.4",
+    "nuxt": "^4.6.4",
+    "vue": "^3.5.44",
+    "vue-echarts": "^8.3.2"
+  },
+  "devDependencies": {
+    "@types/leaflet": "^1.9.22",
+    "typescript": "^6.0.3",
+    "vue-tsc": "^3.3.14"
+  },
+  "private": true,
+  "type": "module"
+}

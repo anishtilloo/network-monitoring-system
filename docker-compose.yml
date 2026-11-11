@@ -1,0 +1,122 @@
+name: ems
+
+# Usage
+#   cp .env.example .env            # then set real secrets
+#   docker compose up -d --build    # db + api + web
+#   docker compose --profile demo up -d --build   # ...plus 3 simulated SNMP devices on 172.30.0.0/24
+#   docker compose up -d db         # just Postgres, for running api/web locally with `npm run dev`
+
+x-sim: &sim
+  build: ./snmp-sim
+  profiles: ['demo']
+  restart: unless-stopped
+  environment: &sim-env
+    COMMUNITY: public
+    V3_USER: monitor
+    V3_AUTH_KEY: monitorAuth123
+    V3_PRIV_KEY: monitorPriv123
+    PEERS: '172.30.0.11 172.30.0.12 172.30.0.13'
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ems}
+      POSTGRES_USER: ${POSTGRES_USER:-ems}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ems}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      # HOST:CONTAINER — change only the left side. Postgres always listens on 5432 inside the container.
+      - '${DB_PORT:-5433}:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+
+  api:
+    build: ./backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      DATABASE_URL: postgres://${POSTGRES_USER:-ems}:${POSTGRES_PASSWORD:-ems}@db:5432/${POSTGRES_DB:-ems}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?Set JWT_ACCESS_SECRET in .env}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:?Set APP_ENCRYPTION_KEY in .env}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@ems.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-Admin@12345}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      CORS_ORIGIN: ${PUBLIC_URL:-http://localhost:3000}
+      POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-60}
+      METRICS_RETENTION_DAYS: ${METRICS_RETENTION_DAYS:-30}
+      DISCOVERY_CONCURRENCY: ${DISCOVERY_CONCURRENCY:-64}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - '${API_PORT:-4000}:4000'
+    networks:
+      backend:
+      monitored:
+        ipv4_address: 172.30.0.2
+
+  web:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      NUXT_API_BASE: http://api:4000
+    ports:
+      - '${WEB_PORT:-3000}:3000'
+    networks: [backend]
+
+  # ---- demo SNMP devices (only with --profile demo) ----
+  sim-core-router:
+    <<: *sim
+    environment:
+      <<: *sim-env
+      SYS_NAME: core-rtr-01
+      SYS_LOCATION: Nagpur DC
+      SYS_DESCR: 'Cisco IOS XE Software, ISR4451 router (simulated)'
+    networks:
+      monitored:
+        ipv4_address: 172.30.0.11
+
+  sim-access-switch:
+    <<: *sim
+    environment:
+      <<: *sim-env
+      SYS_NAME: acc-sw-mum-01
+      SYS_LOCATION: Mumbai Office
+      SYS_DESCR: 'Catalyst 9300 access switch (simulated)'
+    networks:
+      monitored:
+        ipv4_address: 172.30.0.12
+
+  sim-app-server:
+    <<: *sim
+    environment:
+      <<: *sim-env
+      SYS_NAME: app-srv-blr-01
+      SYS_LOCATION: Bengaluru Branch
+    networks:
+      monitored:
+        ipv4_address: 172.30.0.13
+
+networks:
+  backend:
+  # The API container joins this network so it can reach the demo devices.
+  # Real devices on your LAN are reached through Docker's normal outbound NAT.
+  monitored:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  pgdata:
