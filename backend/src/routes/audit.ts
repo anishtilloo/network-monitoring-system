@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { query } from '../db/pool.js';
+import { prisma, type Prisma } from '../db/prisma.js';
 import { requirePermission } from '../middleware/auth.js';
 import { P } from '../rbac/permissions.js';
 import { parse } from '../utils/http.js';
@@ -17,25 +17,21 @@ router.get('/', requirePermission(P.AUDIT_READ), async (req, res) => {
     }),
     req.query,
   );
-  const where: string[] = [];
-  const params: unknown[] = [];
-  if (q.action) {
-    params.push(`${q.action}%`);
-    where.push(`action LIKE $${params.length}`);
-  }
-  if (q.user) {
-    params.push(`%${q.user}%`);
-    where.push(`user_email ILIKE $${params.length}`);
-  }
-  const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const total = await query<{ n: number }>(`SELECT count(*)::int AS n FROM audit_logs ${w}`, params);
-  params.push(q.limit, q.offset);
-  const { rows } = await query(
-    `SELECT id, user_email, action, entity, entity_id, details, ip, created_at
-       FROM audit_logs ${w} ORDER BY created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
-    params,
-  );
-  res.json({ total: total.rows[0].n, items: rows });
+  const where: Prisma.AuditLogWhereInput = {
+    action: q.action ? { startsWith: q.action } : undefined,
+    user_email: q.user ? { contains: q.user, mode: 'insensitive' } : undefined,
+  };
+  const [total, items] = await Promise.all([
+    prisma.auditLog.count({ where }),
+    prisma.auditLog.findMany({
+      where,
+      select: { id: true, user_email: true, action: true, entity: true, entity_id: true, details: true, ip: true, created_at: true },
+      orderBy: { created_at: 'desc' },
+      take: q.limit,
+      skip: q.offset,
+    }),
+  ]);
+  res.json({ total, items });
 });
 
 export default router;

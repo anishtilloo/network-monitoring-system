@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
-import { query, withTransaction } from '../db/pool.js';
+import { prisma, type Prisma, type Tx } from '../db/prisma.js';
 import { requirePermission } from '../middleware/auth.js';
 import { P } from '../rbac/permissions.js';
 import { audit } from '../services/audit.js';
@@ -9,17 +9,27 @@ import { badRequest, conflict, notFound, parse, uuidParam } from '../utils/http.
 
 const router = Router();
 
-const USER_SELECT = `
-  SELECT u.id, u.email, u.name, u.is_active, u.last_login_at, u.created_at,
-         COALESCE(json_agg(json_build_object('id', r.id, 'name', r.name) ORDER BY r.name)
-                  FILTER (WHERE r.id IS NOT NULL), '[]') AS roles
-    FROM users u
-    LEFT JOIN user_roles ur ON ur.user_id = u.id
-    LEFT JOIN roles r ON r.id = ur.role_id`;
+const userSelect = {
+  id: true,
+  email: true,
+  name: true,
+  is_active: true,
+  last_login_at: true,
+  created_at: true,
+  user_roles: { select: { role: { select: { id: true, name: true } } }, orderBy: { role: { name: 'asc' } } },
+} satisfies Prisma.UserSelect;
+
+function toUserDto({ user_roles, ...u }: Prisma.UserGetPayload<{ select: typeof userSelect }>) {
+  return { ...u, roles: user_roles.map((ur) => ur.role) };
+}
+
+async function getUserDto(id: string) {
+  return toUserDto(await prisma.user.findUniqueOrThrow({ where: { id }, select: userSelect }));
+}
 
 router.get('/', requirePermission(P.USERS_READ), async (_req, res) => {
-  const { rows } = await query(`${USER_SELECT} GROUP BY u.id ORDER BY u.created_at`);
-  res.json(rows);
+  const users = await prisma.user.findMany({ select: userSelect, orderBy: { created_at: 'asc' } });
+  res.json(users.map(toUserDto));
 });
 
 const createSchema = z.object({
@@ -31,32 +41,42 @@ const createSchema = z.object({
 });
 
 /** Prevent removing the last active administrator. */
-async function assertAdminRemains(excludingUserId: string) {
-  const { rows } = await query<{ n: number }>(
-    `SELECT count(DISTINCT u.id)::int AS n FROM users u
-       JOIN user_roles ur ON ur.user_id = u.id JOIN roles r ON r.id = ur.role_id
-      WHERE r.name = 'Administrator' AND u.is_active AND u.id <> $1`,
-    [excludingUserId],
-  );
-  if (rows[0].n === 0) throw badRequest('At least one active Administrator must remain');
+async function assertAdminRemains(excludingUserId: string, db: Tx = prisma) {
+  const n = await db.user.count({
+    where: {
+      id: { not: excludingUserId },
+      is_active: true,
+      user_roles: { some: { role: { name: 'Administrator' } } },
+    },
+  });
+  if (n === 0) throw badRequest('At least one active Administrator must remain');
 }
+
+const revokeSessions = (db: Tx, userId: string) =>
+  db.refreshToken.updateMany({ where: { user_id: userId, revoked_at: null }, data: { revoked_at: new Date() } });
 
 router.post('/', requirePermission(P.USERS_WRITE), async (req, res) => {
   const body = parse(createSchema, req.body);
+  const email = body.email.toLowerCase();
   const hash = await bcrypt.hash(body.password, 12);
-  const id = await withTransaction(async (c) => {
-    const exists = await c.query('SELECT 1 FROM users WHERE email = $1', [body.email.toLowerCase()]);
-    if (exists.rowCount) throw conflict('A user with that email already exists');
-    const { rows } = await c.query<{ id: string }>(
-      'INSERT INTO users(email, name, password_hash, is_active) VALUES ($1,$2,$3,$4) RETURNING id',
-      [body.email.toLowerCase(), body.name, hash, body.isActive],
-    );
-    await c.query('INSERT INTO user_roles(user_id, role_id) SELECT $1, unnest($2::int[])', [rows[0].id, body.roleIds]);
-    return rows[0].id;
+  const id = await prisma.$transaction(async (tx) => {
+    if (await tx.user.findUnique({ where: { email }, select: { id: true } })) {
+      throw conflict('A user with that email already exists');
+    }
+    const user = await tx.user.create({
+      data: {
+        email,
+        name: body.name,
+        password_hash: hash,
+        is_active: body.isActive,
+        user_roles: { createMany: { data: body.roleIds.map((role_id) => ({ role_id })), skipDuplicates: true } },
+      },
+      select: { id: true },
+    });
+    return user.id;
   });
   await audit(req, 'user.create', 'user', id, { email: body.email, roleIds: body.roleIds });
-  const { rows } = await query(`${USER_SELECT} WHERE u.id = $1 GROUP BY u.id`, [id]);
-  res.status(201).json(rows[0]);
+  res.status(201).json(await getUserDto(id));
 });
 
 const updateSchema = z.object({
@@ -71,45 +91,42 @@ router.patch('/:id', requirePermission(P.USERS_WRITE), async (req, res) => {
   const body = parse(updateSchema, req.body);
 
   if (id === req.user!.id && body.isActive === false) throw badRequest('You cannot deactivate your own account');
+  const passwordHash = body.password ? await bcrypt.hash(body.password, 12) : undefined;
 
-  await withTransaction(async (c) => {
-    const found = await c.query('SELECT 1 FROM users WHERE id = $1', [id]);
-    if (!found.rowCount) throw notFound('User');
+  await prisma.$transaction(async (tx) => {
+    if (!(await tx.user.findUnique({ where: { id }, select: { id: true } }))) throw notFound('User');
 
     if (body.isActive === false || body.roleIds) {
       const willBeAdmin = body.roleIds
-        ? (await c.query(`SELECT 1 FROM roles WHERE name='Administrator' AND id = ANY($1)`, [body.roleIds])).rowCount
-        : 1;
-      if (body.isActive === false || !willBeAdmin) await assertAdminRemains(id);
+        ? (await tx.role.count({ where: { name: 'Administrator', id: { in: body.roleIds } } })) > 0
+        : true;
+      if (body.isActive === false || !willBeAdmin) await assertAdminRemains(id, tx);
     }
 
-    if (body.name !== undefined) await c.query('UPDATE users SET name=$1 WHERE id=$2', [body.name, id]);
-    if (body.isActive !== undefined) {
-      await c.query('UPDATE users SET is_active=$1 WHERE id=$2', [body.isActive, id]);
-      if (!body.isActive) await c.query('UPDATE refresh_tokens SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL', [id]);
-    }
-    if (body.password) {
-      await c.query('UPDATE users SET password_hash=$1 WHERE id=$2', [await bcrypt.hash(body.password, 12), id]);
-      await c.query('UPDATE refresh_tokens SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL', [id]);
-    }
+    await tx.user.update({
+      where: { id },
+      data: { name: body.name, is_active: body.isActive, password_hash: passwordHash, updated_at: new Date() },
+    });
+    if (body.isActive === false || passwordHash) await revokeSessions(tx, id);
     if (body.roleIds) {
-      await c.query('DELETE FROM user_roles WHERE user_id=$1', [id]);
-      await c.query('INSERT INTO user_roles(user_id, role_id) SELECT $1, unnest($2::int[])', [id, body.roleIds]);
+      await tx.userRole.deleteMany({ where: { user_id: id } });
+      await tx.userRole.createMany({
+        data: body.roleIds.map((role_id) => ({ user_id: id, role_id })),
+        skipDuplicates: true,
+      });
     }
-    await c.query('UPDATE users SET updated_at=now() WHERE id=$1', [id]);
   });
 
   await audit(req, 'user.update', 'user', id, { ...body, password: body.password ? '***' : undefined });
-  const { rows } = await query(`${USER_SELECT} WHERE u.id = $1 GROUP BY u.id`, [id]);
-  res.json(rows[0]);
+  res.json(await getUserDto(id));
 });
 
 router.delete('/:id', requirePermission(P.USERS_WRITE), async (req, res) => {
   const { id } = parse(uuidParam, req.params);
   if (id === req.user!.id) throw badRequest('You cannot delete your own account');
   await assertAdminRemains(id);
-  const { rowCount } = await query('DELETE FROM users WHERE id = $1', [id]);
-  if (!rowCount) throw notFound('User');
+  const { count } = await prisma.user.deleteMany({ where: { id } });
+  if (!count) throw notFound('User');
   await audit(req, 'user.delete', 'user', id);
   res.status(204).end();
 });

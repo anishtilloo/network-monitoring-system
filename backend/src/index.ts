@@ -4,7 +4,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import { pinoHttp } from 'pino-http';
 import { config } from './config.js';
-import { pool } from './db/pool.js';
+import { prisma } from './db/prisma.js';
 import { runMigrations, seed } from './db/migrate.js';
 import { authenticate } from './middleware/auth.js';
 import { recoverStaleJobs } from './services/discovery.js';
@@ -23,6 +23,8 @@ import discoveryRoutes from './routes/discovery.js';
 const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
+// Prisma returns BIGINT columns (ids, byte counters, uptime) as bigint, which JSON cannot encode
+app.set('json replacer', (_key: string, value: unknown) => (typeof value === 'bigint' ? Number(value) : value));
 app.use(helmet());
 app.use(cors({ origin: config.CORS_ORIGIN.split(','), credentials: true }));
 app.use(express.json({ limit: '1mb' }));
@@ -31,7 +33,7 @@ app.use(pinoHttp({ logger, autoLogging: { ignore: (req) => req.url === '/api/hea
 
 app.get('/api/health', async (_req, res) => {
   try {
-    await pool.query('SELECT 1');
+    await prisma.$queryRaw`SELECT 1`;
     res.json({ status: 'ok' });
   } catch {
     res.status(503).json({ status: 'db-unavailable' });
@@ -63,14 +65,17 @@ app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
 async function waitForDatabase(attempts = 30, delayMs = 2000) {
   for (let i = 1; i <= attempts; i++) {
     try {
-      await pool.query('SELECT 1');
+      await prisma.$queryRaw`SELECT 1`;
       if (i > 1) logger.info('database is reachable');
       return;
     } catch (err) {
-      const e = err as NodeJS.ErrnoException;
-      // Wrong credentials won't fix themselves by waiting
-      if ((e as any).code === '28P01' || (e as any).code === '3D000') throw err;
-      logger.warn({ attempt: i, of: attempts, code: e.code, message: e.message }, 'database not ready, retrying');
+      // The pg driver adapter reports connection problems as P2010 with the cause attached
+      const cause = (err as { meta?: { driverAdapterError?: { cause?: { kind?: string; originalCode?: string } } } })
+        .meta?.driverAdapterError?.cause;
+      // Wrong credentials / missing database won't fix themselves by waiting
+      if (cause?.kind === 'AuthenticationFailed' || cause?.kind === 'DatabaseDoesNotExist') throw err;
+      const message = (err as Error).message.split('\n').at(-1);
+      logger.warn({ attempt: i, of: attempts, reason: cause?.kind, code: cause?.originalCode, message }, 'database not ready, retrying');
       if (i === attempts) throw err;
       await new Promise((r) => setTimeout(r, delayMs));
     }
@@ -92,7 +97,7 @@ async function main() {
   const shutdown = (signal: string) => {
     logger.info({ signal }, 'shutting down');
     stopPoller();
-    server.close(() => pool.end().finally(() => process.exit(0)));
+    server.close(() => void prisma.$disconnect().finally(() => process.exit(0)));
     setTimeout(() => process.exit(1), 10_000).unref();
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));

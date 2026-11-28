@@ -1,5 +1,5 @@
 import type { Request } from 'express';
-import { query } from '../db/pool.js';
+import { prisma, type Prisma } from '../db/prisma.js';
 import { clientIp } from '../utils/http.js';
 import { logger } from '../utils/logger.js';
 
@@ -11,19 +11,18 @@ export async function audit(
   details?: Record<string, unknown>,
 ) {
   try {
-    await query(
-      `INSERT INTO audit_logs(user_id, user_email, action, entity, entity_id, details, ip)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [
-        req.user?.id ?? null,
-        req.user?.email ?? null,
+    await prisma.auditLog.create({
+      data: {
+        user_id: req.user?.id ?? null,
+        user_email: req.user?.email ?? null,
         action,
-        entity ?? null,
-        entityId != null ? String(entityId) : null,
-        details ? JSON.stringify(details) : null,
-        clientIp(req),
-      ],
-    );
+        entity: entity ?? null,
+        entity_id: entityId != null ? String(entityId) : null,
+        // Round-trip through JSON to drop undefined values, as the stored JSONB would
+        details: details ? (JSON.parse(JSON.stringify(details)) as Prisma.InputJsonObject) : undefined,
+        ip: clientIp(req),
+      },
+    });
   } catch (err) {
     logger.warn({ err, action }, 'failed to write audit log');
   }

@@ -3,7 +3,7 @@ import bcrypt from 'bcryptjs';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { config } from '../config.js';
-import { query, withTransaction } from '../db/pool.js';
+import { prisma } from '../db/prisma.js';
 import { authenticate, loadAuthUser, signAccessToken } from '../middleware/auth.js';
 import { audit } from '../services/audit.js';
 import { randomToken, sha256 } from '../utils/crypto.js';
@@ -32,11 +32,13 @@ function setRefreshCookie(res: Response, token: string) {
 
 async function issueRefreshToken(userId: string) {
   const token = randomToken();
-  await query(
-    `INSERT INTO refresh_tokens(user_id, token_hash, expires_at)
-     VALUES ($1, $2, now() + make_interval(days => $3))`,
-    [userId, sha256(token), config.REFRESH_TOKEN_TTL_DAYS],
-  );
+  await prisma.refreshToken.create({
+    data: {
+      user_id: userId,
+      token_hash: sha256(token),
+      expires_at: new Date(Date.now() + config.REFRESH_TOKEN_TTL_DAYS * 24 * 3600 * 1000),
+    },
+  });
   return token;
 }
 
@@ -46,11 +48,10 @@ function publicUser(u: NonNullable<Awaited<ReturnType<typeof loadAuthUser>>>) {
 
 router.post('/login', loginLimiter, async (req, res) => {
   const body = parse(z.object({ email: z.email(), password: z.string().min(1) }), req.body);
-  const { rows } = await query<{ id: string; email: string; password_hash: string; is_active: boolean }>(
-    'SELECT id, email, password_hash, is_active FROM users WHERE email = $1',
-    [body.email.toLowerCase()],
-  );
-  const row = rows[0];
+  const row = await prisma.user.findUnique({
+    where: { email: body.email.toLowerCase() },
+    select: { id: true, email: true, password_hash: true, is_active: true },
+  });
   // Constant-ish time: always run a bcrypt compare
   const ok = await bcrypt.compare(body.password, row?.password_hash ?? '$2a$12$invalidinvalidinvalidinvalidinvalidinvalidinvalidinva');
   if (!row || !ok || !row.is_active) {
@@ -58,7 +59,7 @@ router.post('/login', loginLimiter, async (req, res) => {
     throw new HttpError(401, 'Invalid email or password');
   }
 
-  await query('UPDATE users SET last_login_at = now() WHERE id = $1', [row.id]);
+  await prisma.user.update({ where: { id: row.id }, data: { last_login_at: new Date() } });
   const user = (await loadAuthUser(row.id))!;
   req.user = user;
   setRefreshCookie(res, await issueRefreshToken(user.id));
@@ -71,20 +72,28 @@ router.post('/refresh', async (req, res) => {
   const token: string | undefined = req.cookies?.[REFRESH_COOKIE];
   if (!token) throw new HttpError(401, 'No refresh token');
 
-  const result = await withTransaction(async (c) => {
-    const { rows } = await c.query<{ id: string; user_id: string; revoked_at: Date | null; expired: boolean }>(
-      `SELECT id, user_id, revoked_at, expires_at < now() AS expired
-         FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE`,
-      [sha256(token)],
-    );
-    const rt = rows[0];
+  const result = await prisma.$transaction(async (tx) => {
+    const rt = await tx.refreshToken.findUnique({
+      where: { token_hash: sha256(token) },
+      select: { id: true, user_id: true, revoked_at: true, expires_at: true },
+    });
     if (!rt) return null;
+    const revokeFamily = () =>
+      tx.refreshToken.updateMany({ where: { user_id: rt.user_id, revoked_at: null }, data: { revoked_at: new Date() } });
     if (rt.revoked_at) {
-      await c.query('UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [rt.user_id]);
+      await revokeFamily();
       return null;
     }
-    if (rt.expired) return null;
-    await c.query('UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1', [rt.id]);
+    if (rt.expires_at < new Date()) return null;
+    // Claim the token atomically. If a concurrent request rotated it first, this is a reuse.
+    const { count } = await tx.refreshToken.updateMany({
+      where: { id: rt.id, revoked_at: null },
+      data: { revoked_at: new Date() },
+    });
+    if (count === 0) {
+      await revokeFamily();
+      return null;
+    }
     return rt.user_id;
   });
 
@@ -100,7 +109,9 @@ router.post('/refresh', async (req, res) => {
 
 router.post('/logout', async (req, res) => {
   const token: string | undefined = req.cookies?.[REFRESH_COOKIE];
-  if (token) await query('UPDATE refresh_tokens SET revoked_at = now() WHERE token_hash = $1', [sha256(token)]);
+  if (token) {
+    await prisma.refreshToken.updateMany({ where: { token_hash: sha256(token) }, data: { revoked_at: new Date() } });
+  }
   res.clearCookie(REFRESH_COOKIE, { path: '/api/auth' });
   res.status(204).end();
 });
@@ -114,15 +125,16 @@ router.post('/change-password', authenticate, async (req, res) => {
     z.object({ currentPassword: z.string(), newPassword: z.string().min(8).max(128) }),
     req.body,
   );
-  const { rows } = await query<{ password_hash: string }>('SELECT password_hash FROM users WHERE id = $1', [req.user!.id]);
-  if (!(await bcrypt.compare(body.currentPassword, rows[0].password_hash))) {
+  const userId = req.user!.id;
+  const { password_hash } = await prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { password_hash: true } });
+  if (!(await bcrypt.compare(body.currentPassword, password_hash))) {
     throw new HttpError(400, 'Current password is incorrect');
   }
-  await query('UPDATE users SET password_hash = $1, updated_at = now() WHERE id = $2', [
-    await bcrypt.hash(body.newPassword, 12),
-    req.user!.id,
+  const newHash = await bcrypt.hash(body.newPassword, 12);
+  await prisma.$transaction([
+    prisma.user.update({ where: { id: userId }, data: { password_hash: newHash, updated_at: new Date() } }),
+    prisma.refreshToken.updateMany({ where: { user_id: userId, revoked_at: null }, data: { revoked_at: new Date() } }),
   ]);
-  await query('UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [req.user!.id]);
   await audit(req, 'auth.password_changed', 'user', req.user!.id);
   res.status(204).end();
 });

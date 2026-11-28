@@ -1,8 +1,10 @@
 import { Router } from 'express';
-import { query } from '../db/pool.js';
+import { prisma, type Prisma } from '../db/prisma.js';
+import { fleetSeries } from '../db/timeseries.js';
 import { requirePermission } from '../middleware/auth.js';
 import { P } from '../rbac/permissions.js';
 import { parse } from '../utils/http.js';
+import { round } from '../utils/math.js';
 import { rangeSchema, RANGES } from './ranges.js';
 
 const router = Router();
@@ -10,50 +12,104 @@ const router = Router();
 const CPU_WARN = 85;
 const MEM_WARN = 90;
 
+const nameSelect = { id: true, display_name: true, hostname: true, ip: true } satisfies Prisma.DeviceSelect;
+const displayName = (d: { display_name: string | null; hostname: string | null; ip: string }) =>
+  d.display_name ?? d.hostname ?? d.ip;
+const nonNull = (...xs: (number | null)[]) => xs.filter((x): x is number => x != null);
+
 router.get('/summary', requirePermission(P.DASHBOARD_READ), async (_req, res) => {
-  const [totals, byType, topCpu, topMem, topBw, issues, sites] = await Promise.all([
-    query(`
-      SELECT count(*)::int                                            AS total,
-             count(*) FILTER (WHERE status='up')::int                 AS up,
-             count(*) FILTER (WHERE status='down')::int               AS down,
-             count(*) FILTER (WHERE NOT snmp_enabled)::int            AS unmanaged,
-             round(avg(cpu_pct) FILTER (WHERE status='up')::numeric, 1) AS avg_cpu,
-             round(avg(mem_pct) FILTER (WHERE status='up')::numeric, 1) AS avg_mem,
-             COALESCE(sum(rx_bps) FILTER (WHERE status='up'), 0)      AS rx_bps,
-             COALESCE(sum(tx_bps) FILTER (WHERE status='up'), 0)      AS tx_bps,
-             round(avg(latency_ms) FILTER (WHERE status='up')::numeric, 1) AS avg_latency
-        FROM devices`),
-    query(`SELECT device_type AS type, count(*)::int AS count FROM devices GROUP BY 1 ORDER BY 2 DESC`),
-    query(`SELECT id, COALESCE(display_name, hostname, host(ip)) AS name, host(ip) AS ip, cpu_pct AS value
-             FROM devices WHERE status='up' AND cpu_pct IS NOT NULL ORDER BY cpu_pct DESC LIMIT 5`),
-    query(`SELECT id, COALESCE(display_name, hostname, host(ip)) AS name, host(ip) AS ip, mem_pct AS value
-             FROM devices WHERE status='up' AND mem_pct IS NOT NULL ORDER BY mem_pct DESC LIMIT 5`),
-    query(`SELECT id, COALESCE(display_name, hostname, host(ip)) AS name, host(ip) AS ip,
-                  rx_bps AS rx, tx_bps AS tx, COALESCE(rx_bps,0)+COALESCE(tx_bps,0) AS value
-             FROM devices WHERE status='up' AND (rx_bps IS NOT NULL OR tx_bps IS NOT NULL)
-            ORDER BY value DESC LIMIT 5`),
-    query(
-      `SELECT id, COALESCE(display_name, hostname, host(ip)) AS name, host(ip) AS ip, status, cpu_pct, mem_pct, last_polled_at,
-              CASE WHEN status='down' THEN 'critical' ELSE 'warning' END AS severity,
-              CASE WHEN status='down' THEN 'Device unreachable'
-                   WHEN cpu_pct >= $1 THEN 'High CPU ' || round(cpu_pct::numeric) || '%'
-                   ELSE 'High memory ' || round(mem_pct::numeric) || '%' END AS message
-         FROM devices
-        WHERE status='down' OR (snmp_enabled AND (cpu_pct >= $1 OR mem_pct >= $2))
-        ORDER BY (status='down') DESC, greatest(cpu_pct, mem_pct) DESC NULLS LAST
-        LIMIT 20`,
-      [CPU_WARN, MEM_WARN],
-    ),
-    query(`SELECT count(*)::int AS n FROM locations`),
-  ]);
+  const up = { status: 'up' } satisfies Prisma.DeviceWhereInput;
+  const [total, upCount, downCount, unmanaged, upAgg, byType, topCpu, topMem, withTraffic, issueRows, sites] =
+    await Promise.all([
+      prisma.device.count(),
+      prisma.device.count({ where: up }),
+      prisma.device.count({ where: { status: 'down' } }),
+      prisma.device.count({ where: { snmp_enabled: false } }),
+      prisma.device.aggregate({
+        where: up,
+        _avg: { cpu_pct: true, mem_pct: true, latency_ms: true },
+        _sum: { rx_bps: true, tx_bps: true },
+      }),
+      prisma.device.groupBy({
+        by: ['device_type'],
+        _count: { _all: true },
+        orderBy: { _count: { device_type: 'desc' } },
+      }),
+      prisma.device.findMany({
+        where: { ...up, cpu_pct: { not: null } },
+        select: { ...nameSelect, cpu_pct: true },
+        orderBy: { cpu_pct: 'desc' },
+        take: 5,
+      }),
+      prisma.device.findMany({
+        where: { ...up, mem_pct: { not: null } },
+        select: { ...nameSelect, mem_pct: true },
+        orderBy: { mem_pct: 'desc' },
+        take: 5,
+      }),
+      // Ranked by rx + tx, which Prisma cannot order by, so sort in memory
+      prisma.device.findMany({
+        where: { ...up, OR: [{ rx_bps: { not: null } }, { tx_bps: { not: null } }] },
+        select: { ...nameSelect, rx_bps: true, tx_bps: true },
+      }),
+      prisma.device.findMany({
+        where: {
+          OR: [
+            { status: 'down' },
+            { snmp_enabled: true, OR: [{ cpu_pct: { gte: CPU_WARN } }, { mem_pct: { gte: MEM_WARN } }] },
+          ],
+        },
+        select: { ...nameSelect, status: true, cpu_pct: true, mem_pct: true, last_polled_at: true },
+      }),
+      prisma.location.count(),
+    ]);
+
+  const topBandwidth = withTraffic
+    .map((d) => ({ id: d.id, name: displayName(d), ip: d.ip, rx: d.rx_bps, tx: d.tx_bps, value: (d.rx_bps ?? 0) + (d.tx_bps ?? 0) }))
+    .sort((a, b) => b.value - a.value)
+    .slice(0, 5);
+
+  // Down first, then by the worse of CPU / memory (devices with neither last)
+  const peak = (d: { cpu_pct: number | null; mem_pct: number | null }) => {
+    const v = nonNull(d.cpu_pct, d.mem_pct);
+    return v.length ? Math.max(...v) : -Infinity;
+  };
+  const issues = issueRows
+    .sort((a, b) => Number(b.status === 'down') - Number(a.status === 'down') || peak(b) - peak(a))
+    .slice(0, 20)
+    .map((d) => ({
+      id: d.id,
+      name: displayName(d),
+      ip: d.ip,
+      status: d.status,
+      cpu_pct: d.cpu_pct,
+      mem_pct: d.mem_pct,
+      last_polled_at: d.last_polled_at,
+      severity: d.status === 'down' ? 'critical' : 'warning',
+      message:
+        d.status === 'down'
+          ? 'Device unreachable'
+          : d.cpu_pct != null && d.cpu_pct >= CPU_WARN
+            ? `High CPU ${round(d.cpu_pct)}%`
+            : `High memory ${round(d.mem_pct)}%`,
+    }));
+
   res.json({
-    ...totals.rows[0],
-    sites: sites.rows[0].n,
-    by_type: byType.rows,
-    top_cpu: topCpu.rows,
-    top_mem: topMem.rows,
-    top_bandwidth: topBw.rows,
-    issues: issues.rows,
+    total,
+    up: upCount,
+    down: downCount,
+    unmanaged,
+    avg_cpu: round(upAgg._avg.cpu_pct, 1),
+    avg_mem: round(upAgg._avg.mem_pct, 1),
+    rx_bps: upAgg._sum.rx_bps ?? 0,
+    tx_bps: upAgg._sum.tx_bps ?? 0,
+    avg_latency: round(upAgg._avg.latency_ms, 1),
+    sites,
+    by_type: byType.map((t) => ({ type: t.device_type, count: t._count._all })),
+    top_cpu: topCpu.map((d) => ({ id: d.id, name: displayName(d), ip: d.ip, value: d.cpu_pct })),
+    top_mem: topMem.map((d) => ({ id: d.id, name: displayName(d), ip: d.ip, value: d.mem_pct })),
+    top_bandwidth: topBandwidth,
+    issues,
   });
 });
 
@@ -61,24 +117,7 @@ router.get('/summary', requirePermission(P.DASHBOARD_READ), async (_req, res) =>
 router.get('/timeseries', requirePermission(P.DASHBOARD_READ), async (req, res) => {
   const { range } = parse(rangeSchema, req.query);
   const r = RANGES[range];
-  const { rows } = await query(
-    `WITH per_device AS (
-       SELECT date_bin($1::interval, ts, 'epoch') AS t, device_id,
-              avg(rx_bps) AS rx, avg(tx_bps) AS tx, avg(cpu_pct) AS cpu, avg(mem_pct) AS mem, bool_or(up) AS up
-         FROM device_metrics
-        WHERE ts > now() - $2::interval
-        GROUP BY 1, 2)
-     SELECT t,
-            COALESCE(sum(rx), 0) AS rx,
-            COALESCE(sum(tx), 0) AS tx,
-            round(avg(cpu)::numeric, 2) AS cpu,
-            round(avg(mem)::numeric, 2) AS mem,
-            count(*) FILTER (WHERE up)::int AS up,
-            count(*) FILTER (WHERE NOT up)::int AS down
-       FROM per_device GROUP BY t ORDER BY t`,
-    [r.bucket, r.window],
-  );
-  res.json({ range, bucket: r.bucket, points: rows });
+  res.json({ range, bucket: r.bucket, points: await fleetSeries(r.bucket, r.window) });
 });
 
 export default router;

@@ -1,6 +1,7 @@
 import net from 'node:net';
 import { config } from '../config.js';
-import { query } from '../db/pool.js';
+import { isUniqueViolation, prisma, type Prisma } from '../db/prisma.js';
+import type { Device } from '../generated/prisma/client.js';
 import { expandTargets, mapLimit } from '../utils/cidr.js';
 import { logger } from '../utils/logger.js';
 import { classifyDevice } from './classify.js';
@@ -37,26 +38,71 @@ async function probe(ip: string, creds: SnmpCredential[]): Promise<{ cred: SnmpC
   return null;
 }
 
-async function upsertSnmpDevice(ip: string, cred: SnmpCredential, sys: SystemInfo): Promise<{ id: string; isNew: boolean }> {
+/**
+ * Create the device for `ip`, or update the existing one with changes derived from its current
+ * values (Prisma's upsert cannot reference the existing row). Reports whether it was created.
+ */
+async function upsertDeviceByIp(
+  ip: string,
+  create: Omit<Prisma.DeviceUncheckedCreateInput, 'ip'>,
+  update: (existing: Device) => Prisma.DeviceUncheckedUpdateInput,
+): Promise<{ id: string; isNew: boolean }> {
+  for (let attempt = 0; ; attempt++) {
+    const existing = await prisma.device.findUnique({ where: { ip } });
+    if (existing) {
+      await prisma.device.update({ where: { id: existing.id }, data: update(existing), select: { id: true } });
+      return { id: existing.id, isNew: false };
+    }
+    try {
+      const { id } = await prisma.device.create({ data: { ...create, ip }, select: { id: true } });
+      return { id, isNew: true };
+    } catch (err) {
+      // A concurrent scan inserted the same IP in between: retry once as an update
+      if (!isUniqueViolation(err) || attempt > 0) throw err;
+    }
+  }
+}
+
+async function upsertSnmpDevice(ip: string, cred: SnmpCredential, sys: SystemInfo) {
   const cls = classifyDevice(sys);
   const locationId = await resolveLocationId(sys.sysLocation);
-  const { rows } = await query<{ id: string; is_new: boolean }>(
-    `INSERT INTO devices(ip, hostname, sys_name, sys_descr, sys_object_id, sys_contact, sys_location, vendor, device_type,
-                         snmp_enabled, credential_id, location_id, status, uptime_seconds, last_seen_at, discovered_via)
-     VALUES ($1,$2,$2,$3,$4,$5,$6,$7,$8,TRUE,$9,$10,'up',$11,now(),'snmp-scan')
-     ON CONFLICT (ip) DO UPDATE SET
-        sys_name=EXCLUDED.sys_name, sys_descr=EXCLUDED.sys_descr, sys_object_id=EXCLUDED.sys_object_id,
-        sys_contact=EXCLUDED.sys_contact, sys_location=EXCLUDED.sys_location,
-        hostname=COALESCE(devices.hostname, EXCLUDED.hostname),
-        vendor=COALESCE(EXCLUDED.vendor, devices.vendor),
-        device_type=CASE WHEN devices.device_type='unknown' THEN EXCLUDED.device_type ELSE devices.device_type END,
-        snmp_enabled=TRUE, credential_id=EXCLUDED.credential_id,
-        location_id=COALESCE(devices.location_id, EXCLUDED.location_id),
-        status='up', uptime_seconds=EXCLUDED.uptime_seconds, last_seen_at=now(), updated_at=now()
-     RETURNING id, (xmax = 0) AS is_new`,
-    [ip, sys.sysName, sys.sysDescr, sys.sysObjectID, sys.sysContact, sys.sysLocation, cls.vendor, cls.type, cred.id, locationId, sys.uptimeSeconds],
+  const now = new Date();
+  const system = {
+    sys_name: sys.sysName,
+    sys_descr: sys.sysDescr,
+    sys_object_id: sys.sysObjectID,
+    sys_contact: sys.sysContact,
+    sys_location: sys.sysLocation,
+  };
+  return upsertDeviceByIp(
+    ip,
+    {
+      ...system,
+      hostname: sys.sysName,
+      vendor: cls.vendor,
+      device_type: cls.type,
+      snmp_enabled: true,
+      credential_id: cred.id,
+      location_id: locationId,
+      status: 'up',
+      uptime_seconds: sys.uptimeSeconds,
+      last_seen_at: now,
+      discovered_via: 'snmp-scan',
+    },
+    (d) => ({
+      ...system,
+      hostname: d.hostname ?? sys.sysName,
+      vendor: cls.vendor ?? undefined,
+      device_type: d.device_type === 'unknown' ? cls.type : undefined,
+      snmp_enabled: true,
+      credential_id: cred.id,
+      location_id: d.location_id ?? locationId,
+      status: 'up',
+      uptime_seconds: sys.uptimeSeconds,
+      last_seen_at: now,
+      updated_at: now,
+    }),
   );
-  return { id: rows[0].id, isNew: rows[0].is_new };
 }
 
 /** Read a device's ARP cache to find neighbours (including hosts without SNMP). */
@@ -79,26 +125,27 @@ async function harvestArp(ip: string, cred: SnmpCredential): Promise<Map<string,
 
 export async function runDiscoveryJob(jobId: string) {
   active.add(jobId);
-  const { rows } = await query<{ targets: string[]; credential_ids: number[]; harvest_arp: boolean; ping_sweep: boolean }>(
-    'SELECT targets, credential_ids, harvest_arp, ping_sweep FROM discovery_jobs WHERE id=$1',
-    [jobId],
-  );
-  const job = rows[0];
+  const job = await prisma.discoveryJob.findUnique({
+    where: { id: jobId },
+    select: { targets: true, credential_ids: true, harvest_arp: true, ping_sweep: true },
+  });
   if (!job) return;
+  const updateJob = (data: Prisma.DiscoveryJobUpdateInput) => prisma.discoveryJob.update({ where: { id: jobId }, data });
+  const recordResult = (data: Omit<Prisma.DiscoveryResultUncheckedCreateInput, 'job_id'>) =>
+    prisma.discoveryResult.create({ data: { ...data, job_id: jobId } });
 
   let scanned = 0;
   let found = 0;
   let created = 0;
-  const flush = () =>
-    query('UPDATE discovery_jobs SET scanned_hosts=$2, found_devices=$3, new_devices=$4 WHERE id=$1', [jobId, scanned, found, created]);
+  const flush = () => updateJob({ scanned_hosts: scanned, found_devices: found, new_devices: created });
 
   try {
     const { creds, unreadable } = await loadCredentials(job.credential_ids);
     const skipped = unreadable.length ? `Skipped profile ${unreadable.map((n) => `"${n}"`).join(', ')}: it ${UNREADABLE_HINT}` : null;
     if (!creds.length) throw new Error(skipped ?? 'No valid SNMP credential profiles selected');
-    if (skipped) await query('UPDATE discovery_jobs SET error=$2 WHERE id=$1', [jobId, skipped]);
+    if (skipped) await updateJob({ error: skipped });
     const ips = expandTargets(job.targets, config.DISCOVERY_MAX_HOSTS);
-    await query(`UPDATE discovery_jobs SET status='running', started_at=now(), total_hosts=$2 WHERE id=$1`, [jobId, ips.length]);
+    await updateJob({ status: 'running', started_at: new Date(), total_hosts: ips.length });
     logger.info({ jobId, hosts: ips.length }, 'discovery started');
 
     const responders: { ip: string; id: string; cred: SnmpCredential }[] = [];
@@ -112,22 +159,17 @@ export async function runDiscoveryJob(jobId: string) {
         if (job.ping_sweep && !unmanaged.has(ip)) {
           const r = await checkReachability(ip, { timeoutMs: 1000 });
           if (r.up) {
-            const { rows: d } = await query<{ id: string; is_new: boolean }>(
-              `INSERT INTO devices(ip, snmp_enabled, status, latency_ms, reach_method, discovered_via, last_seen_at, last_polled_at)
-               VALUES ($1,FALSE,'up',$2,$3,'ping',now(),now())
-               ON CONFLICT (ip) DO UPDATE SET status='up', latency_ms=EXCLUDED.latency_ms, reach_method=EXCLUDED.reach_method,
-                 snmp_reachable=CASE WHEN devices.snmp_enabled THEN FALSE ELSE devices.snmp_reachable END,
-                 last_seen_at=now(), last_polled_at=now()
-               RETURNING id, (xmax = 0) AS is_new`,
-              [ip, r.rttMs, r.method],
-            );
-            unmanaged.set(ip, d[0].id);
+            const now = new Date();
+            const seen = { status: 'up', latency_ms: r.rttMs, reach_method: r.method, last_seen_at: now, last_polled_at: now };
+            const d = await upsertDeviceByIp(ip, { ...seen, snmp_enabled: false, discovered_via: 'ping' }, (existing) => ({
+              ...seen,
+              // An SNMP-managed device that only answers ping: online, but SNMP is silent
+              snmp_reachable: existing.snmp_enabled ? false : undefined,
+            }));
+            unmanaged.set(ip, d.id);
             found++;
-            if (d[0].is_new) created++;
-            await query(
-              `INSERT INTO discovery_results(job_id, ip, device_id, responded, is_new, source) VALUES ($1,$2,$3,FALSE,$4,'ping')`,
-              [jobId, ip, d[0].id, d[0].is_new],
-            );
+            if (d.isNew) created++;
+            await recordResult({ ip, device_id: d.id, responded: false, is_new: d.isNew, source: 'ping' });
           }
         }
         scanned++;
@@ -138,11 +180,15 @@ export async function runDiscoveryJob(jobId: string) {
       found++;
       if (isNew) created++;
       responders.push({ ip, id, cred: hit.cred });
-      await query(
-        `INSERT INTO discovery_results(job_id, ip, device_id, responded, is_new, source, sys_name, sys_descr)
-         VALUES ($1,$2,$3,TRUE,$4,'snmp',$5,$6)`,
-        [jobId, ip, id, isNew, hit.sys.sysName, hit.sys.sysDescr?.slice(0, 500)],
-      );
+      await recordResult({
+        ip,
+        device_id: id,
+        responded: true,
+        is_new: isNew,
+        source: 'snmp',
+        sys_name: hit.sys.sysName,
+        sys_descr: hit.sys.sysDescr?.slice(0, 500),
+      });
     };
 
     try {
@@ -159,30 +205,26 @@ export async function runDiscoveryJob(jobId: string) {
         });
         const extra = [...neighbours.keys()].filter((ip) => !scannedSet.has(ip)).slice(0, config.DISCOVERY_MAX_HOSTS);
         if (extra.length) {
-          await query('UPDATE discovery_jobs SET total_hosts = total_hosts + $2 WHERE id=$1', [jobId, extra.length]);
+          await updateJob({ total_hosts: { increment: extra.length } });
           await mapLimit(extra, config.DISCOVERY_CONCURRENCY, scan, () => cancelled.has(jobId));
         }
 
         const snmpIps = new Set(responders.map((r) => r.ip));
         for (const [nip, mac] of neighbours) {
           if (snmpIps.has(nip) || unmanaged.has(nip)) {
-            if (mac) await query('UPDATE devices SET mac_address=COALESCE(mac_address,$2) WHERE ip=$1', [nip, mac]);
+            if (mac) await prisma.device.updateMany({ where: { ip: nip, mac_address: null }, data: { mac_address: mac } });
             continue;
           }
-          const { rows: d } = await query<{ id: string; is_new: boolean }>(
-            `INSERT INTO devices(ip, mac_address, snmp_enabled, status, discovered_via, last_seen_at)
-             VALUES ($1,$2,FALSE,'unknown','arp',now())
-             ON CONFLICT (ip) DO UPDATE SET mac_address=COALESCE(EXCLUDED.mac_address, devices.mac_address), last_seen_at=now()
-             RETURNING id, (xmax = 0) AS is_new`,
-            [nip, mac],
+          const now = new Date();
+          const d = await upsertDeviceByIp(
+            nip,
+            { mac_address: mac, snmp_enabled: false, status: 'unknown', discovered_via: 'arp', last_seen_at: now },
+            () => ({ mac_address: mac ?? undefined, last_seen_at: now }),
           );
-          unmanaged.set(nip, d[0].id);
+          unmanaged.set(nip, d.id);
           found++;
-          if (d[0].is_new) created++;
-          await query(
-            `INSERT INTO discovery_results(job_id, ip, device_id, responded, is_new, source) VALUES ($1,$2,$3,FALSE,$4,'arp')`,
-            [jobId, nip, d[0].id, d[0].is_new],
-          );
+          if (d.isNew) created++;
+          await recordResult({ ip: nip, device_id: d.id, responded: false, is_new: d.isNew, source: 'arp' });
         }
       }
     } finally {
@@ -191,7 +233,7 @@ export async function runDiscoveryJob(jobId: string) {
 
     await flush();
     const status = cancelled.has(jobId) ? 'cancelled' : 'completed';
-    await query(`UPDATE discovery_jobs SET status=$2, finished_at=now() WHERE id=$1`, [jobId, status]);
+    await updateJob({ status, finished_at: new Date() });
     logger.info({ jobId, scanned, found, created, status }, 'discovery finished');
 
     // Take a first measurement so the UI has data immediately: full SNMP poll for responders,
@@ -205,7 +247,7 @@ export async function runDiscoveryJob(jobId: string) {
   } catch (err) {
     logger.error({ err, jobId }, 'discovery failed');
     await flush().catch(() => {});
-    await query(`UPDATE discovery_jobs SET status='failed', error=$2, finished_at=now() WHERE id=$1`, [jobId, (err as Error).message]);
+    await updateJob({ status: 'failed', error: (err as Error).message, finished_at: new Date() });
   } finally {
     active.delete(jobId);
     cancelled.delete(jobId);
@@ -214,8 +256,8 @@ export async function runDiscoveryJob(jobId: string) {
 
 /** Jobs left "running" by a crash/restart can never finish; mark them failed. */
 export async function recoverStaleJobs() {
-  await query(
-    `UPDATE discovery_jobs SET status='failed', error='Interrupted by server restart', finished_at=now()
-      WHERE status IN ('queued','running')`,
-  );
+  await prisma.discoveryJob.updateMany({
+    where: { status: { in: ['queued', 'running'] } },
+    data: { status: 'failed', error: 'Interrupted by server restart', finished_at: new Date() },
+  });
 }

@@ -1,9 +1,12 @@
 # ---- build ----
 FROM node:22-alpine AS build
 WORKDIR /app
+# openssl: needed by Prisma's schema engine (migrations) on Alpine
+RUN apk add --no-cache openssl
 COPY package*.json ./
 RUN npm ci
-COPY tsconfig.json ./
+COPY tsconfig.json prisma.config.ts ./
+COPY prisma ./prisma
 COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
@@ -11,9 +14,10 @@ RUN npm run build && npm prune --omit=dev
 FROM node:22-alpine
 ENV NODE_ENV=production
 WORKDIR /app
-RUN apk add --no-cache tini iputils
-COPY --from=build --chown=node:node /app/package.json ./
+RUN apk add --no-cache tini iputils openssl
+COPY --from=build --chown=node:node /app/package.json /app/prisma.config.ts ./
 COPY --from=build --chown=node:node /app/node_modules ./node_modules
+COPY --from=build --chown=node:node /app/prisma ./prisma
 COPY --from=build --chown=node:node /app/dist ./dist
 USER node
 EXPOSE 4000

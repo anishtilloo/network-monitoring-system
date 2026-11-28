@@ -1,0 +1,290 @@
+// Prisma schema for the EMS database.
+//
+// Field names deliberately match the column names (snake_case) so API responses keep the
+// exact shape the frontend already consumes. Change the schema here, then run
+// `npm run db:migrate -- --name <change>` to generate a migration.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------- RBAC ----------
+
+model Permission {
+  key              String           @id
+  description      String
+  category         String
+  role_permissions RolePermission[]
+
+  @@map("permissions")
+}
+
+model Role {
+  id               Int              @id @default(autoincrement())
+  name             String           @unique
+  description      String           @default("")
+  /// System roles cannot be deleted or renamed
+  is_system        Boolean          @default(false)
+  created_at       DateTime         @default(now()) @db.Timestamptz(6)
+  role_permissions RolePermission[]
+  user_roles       UserRole[]
+
+  @@map("roles")
+}
+
+model RolePermission {
+  role_id        Int
+  permission_key String
+  role           Role       @relation(fields: [role_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  permission     Permission @relation(fields: [permission_key], references: [key], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([role_id, permission_key])
+  @@map("role_permissions")
+}
+
+model User {
+  id             String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email          String         @unique
+  name           String
+  password_hash  String
+  is_active      Boolean        @default(true)
+  last_login_at  DateTime?      @db.Timestamptz(6)
+  created_at     DateTime       @default(now()) @db.Timestamptz(6)
+  updated_at     DateTime       @default(now()) @db.Timestamptz(6)
+  user_roles     UserRole[]
+  refresh_tokens RefreshToken[]
+  audit_logs     AuditLog[]
+  discovery_jobs DiscoveryJob[]
+
+  @@map("users")
+}
+
+model UserRole {
+  user_id String @db.Uuid
+  role_id Int
+  user    User   @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  role    Role   @relation(fields: [role_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([user_id, role_id])
+  @@map("user_roles")
+}
+
+model RefreshToken {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id    String    @db.Uuid
+  token_hash String    @unique
+  expires_at DateTime  @db.Timestamptz(6)
+  revoked_at DateTime? @db.Timestamptz(6)
+  created_at DateTime  @default(now()) @db.Timestamptz(6)
+  user       User      @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([user_id], map: "idx_refresh_tokens_user")
+  @@map("refresh_tokens")
+}
+
+model AuditLog {
+  id         BigInt   @id @default(autoincrement())
+  user_id    String?  @db.Uuid
+  user_email String?
+  /// e.g. device.create
+  action     String
+  entity     String?
+  entity_id  String?
+  details    Json?
+  ip         String?
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+  user       User?    @relation(fields: [user_id], references: [id], onDelete: SetNull, onUpdate: NoAction)
+
+  @@index([created_at(sort: Desc)], map: "idx_audit_created")
+  @@map("audit_logs")
+}
+
+// ---------- Locations ----------
+
+model Location {
+  id         Int      @id @default(autoincrement())
+  name       String   @unique
+  address    String   @default("")
+  latitude   Float?
+  longitude  Float?
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+  devices    Device[]
+
+  @@map("locations")
+}
+
+// ---------- SNMP credential profiles ----------
+
+model SnmpCredential {
+  id         Int      @id @default(autoincrement())
+  name       String   @unique
+  /// '1' | '2c' | '3' (CHECK constraint in the migration)
+  version    String
+  port       Int      @default(161)
+  /// Encrypted JSON: { community } for v1/v2c, { username, level, authProtocol, authKey, privProtocol, privKey } for v3
+  secret_enc String
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+  devices    Device[]
+
+  @@map("snmp_credentials")
+}
+
+// ---------- Devices ----------
+
+model Device {
+  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ip                String            @unique @db.Inet
+  hostname          String?
+  display_name      String?
+  sys_name          String?
+  sys_descr         String?
+  sys_object_id     String?
+  sys_contact       String?
+  sys_location      String?
+  vendor            String?
+  /// router, switch, firewall, server, printer, access-point, storage, unknown
+  device_type       String            @default("unknown")
+  mac_address       String?
+  /// false = seen only via ARP/ping/manual, not SNMP-polled
+  snmp_enabled      Boolean           @default(true)
+  credential_id     Int?
+  location_id       Int?
+  /// 'up' | 'down' | 'unknown' (CHECK constraint in the migration)
+  status            String            @default("unknown")
+  uptime_seconds    BigInt?
+  cpu_pct           Float?            @db.Real
+  mem_pct           Float?            @db.Real
+  rx_bps            Float?
+  tx_bps            Float?
+  latency_ms        Float?            @db.Real
+  last_polled_at    DateTime?         @db.Timestamptz(6)
+  last_seen_at      DateTime?         @db.Timestamptz(6)
+  /// manual | snmp-scan | arp | ping
+  discovered_via    String            @default("manual")
+  created_at        DateTime          @default(now()) @db.Timestamptz(6)
+  updated_at        DateTime          @default(now()) @db.Timestamptz(6)
+  /// NULL = not tried, FALSE = online but SNMP silent
+  snmp_reachable    Boolean?
+  /// icmp | tcp | snmp
+  reach_method      String?
+  credential        SnmpCredential?   @relation(fields: [credential_id], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  location          Location?         @relation(fields: [location_id], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  interfaces        Interface[]
+  metrics           DeviceMetric[]
+  discovery_results DiscoveryResult[]
+
+  @@index([location_id], map: "idx_devices_location")
+  @@index([status], map: "idx_devices_status")
+  @@map("devices")
+}
+
+model Interface {
+  id              BigInt            @id @default(autoincrement())
+  device_id       String            @db.Uuid
+  if_index        Int
+  name            String?
+  descr           String?
+  alias           String?
+  mac_address     String?
+  speed_bps       BigInt?
+  admin_status    String?
+  oper_status     String?
+  in_bps          Float?
+  out_bps         Float?
+  /// Last raw counters, used to compute rates between polls
+  last_in_octets  Decimal?          @db.Decimal
+  last_out_octets Decimal?          @db.Decimal
+  last_counter_hc Boolean?
+  last_counter_at DateTime?         @db.Timestamptz(6)
+  updated_at      DateTime          @default(now()) @db.Timestamptz(6)
+  device          Device            @relation(fields: [device_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  metrics         InterfaceMetric[]
+
+  @@unique([device_id, if_index])
+  @@map("interfaces")
+}
+
+// ---------- Time-series metrics ----------
+
+model DeviceMetric {
+  device_id       String   @db.Uuid
+  ts              DateTime @db.Timestamptz(6)
+  cpu_pct         Float?   @db.Real
+  mem_pct         Float?   @db.Real
+  mem_used_bytes  BigInt?
+  mem_total_bytes BigInt?
+  rx_bps          Float?
+  tx_bps          Float?
+  latency_ms      Float?   @db.Real
+  up              Boolean
+  device          Device   @relation(fields: [device_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([device_id, ts])
+  @@index([ts], map: "idx_device_metrics_ts", type: Brin)
+  @@map("device_metrics")
+}
+
+model InterfaceMetric {
+  interface_id BigInt
+  ts           DateTime  @db.Timestamptz(6)
+  in_bps       Float?
+  out_bps      Float?
+  in_errors    BigInt?
+  out_errors   BigInt?
+  interface    Interface @relation(fields: [interface_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([interface_id, ts])
+  @@index([ts], map: "idx_interface_metrics_ts", type: Brin)
+  @@map("interface_metrics")
+}
+
+// ---------- Discovery ----------
+
+model DiscoveryJob {
+  id             String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  /// CIDRs / ranges / single IPs
+  targets        String[]
+  credential_ids Int[]
+  harvest_arp    Boolean           @default(true)
+  /// 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' (CHECK constraint in the migration)
+  status         String            @default("queued")
+  total_hosts    Int               @default(0)
+  scanned_hosts  Int               @default(0)
+  found_devices  Int               @default(0)
+  new_devices    Int               @default(0)
+  error          String?
+  created_by     String?           @db.Uuid
+  started_at     DateTime?         @db.Timestamptz(6)
+  finished_at    DateTime?         @db.Timestamptz(6)
+  created_at     DateTime          @default(now()) @db.Timestamptz(6)
+  ping_sweep     Boolean           @default(true)
+  creator        User?             @relation(fields: [created_by], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  results        DiscoveryResult[]
+
+  @@map("discovery_jobs")
+}
+
+model DiscoveryResult {
+  id         BigInt       @id @default(autoincrement())
+  job_id     String       @db.Uuid
+  ip         String       @db.Inet
+  device_id  String?      @db.Uuid
+  responded  Boolean
+  is_new     Boolean      @default(false)
+  /// snmp | arp | ping
+  source     String
+  sys_name   String?
+  sys_descr  String?
+  created_at DateTime     @default(now()) @db.Timestamptz(6)
+  job        DiscoveryJob @relation(fields: [job_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  device     Device?      @relation(fields: [device_id], references: [id], onDelete: SetNull, onUpdate: NoAction)
+
+  @@index([job_id], map: "idx_discovery_results_job")
+  @@map("discovery_results")
+}

@@ -2,7 +2,7 @@ import { Router } from 'express';
 import net from 'node:net';
 import { z } from 'zod';
 import { config } from '../config.js';
-import { query } from '../db/pool.js';
+import { isNotFound, isUniqueViolation, prisma } from '../db/prisma.js';
 import { requirePermission } from '../middleware/auth.js';
 import { P } from '../rbac/permissions.js';
 import { audit } from '../services/audit.js';
@@ -67,24 +67,23 @@ function maskRow(r: { id: number; name: string; version: string; port: number; s
 }
 
 router.get('/credentials', requirePermission(P.DISCOVERY_READ), async (_req, res) => {
-  const { rows } = await query(
-    `SELECT c.*, (SELECT count(*)::int FROM devices d WHERE d.credential_id = c.id) AS device_count
-       FROM snmp_credentials c ORDER BY c.name`,
-  );
-  res.json(rows.map(maskRow));
+  const creds = await prisma.snmpCredential.findMany({
+    include: { _count: { select: { devices: true } } },
+    orderBy: { name: 'asc' },
+  });
+  res.json(creds.map(({ _count, ...c }) => maskRow({ ...c, device_count: _count.devices })));
 });
 
 router.post('/credentials', requirePermission(P.CREDENTIALS_MANAGE), async (req, res) => {
   const c = parse(credSchema, req.body);
   try {
-    const { rows } = await query(
-      'INSERT INTO snmp_credentials(name, version, port, secret_enc) VALUES ($1,$2,$3,$4) RETURNING *',
-      [c.name, c.version, c.port, encryptJson(secretOf(c))],
-    );
-    await audit(req, 'credential.create', 'snmp_credential', rows[0].id, { name: c.name, version: c.version });
-    res.status(201).json(maskRow(rows[0]));
-  } catch (e: any) {
-    if (e.code === '23505') throw conflict('A profile with that name already exists');
+    const row = await prisma.snmpCredential.create({
+      data: { name: c.name, version: c.version, port: c.port, secret_enc: encryptJson(secretOf(c)) },
+    });
+    await audit(req, 'credential.create', 'snmp_credential', row.id, { name: c.name, version: c.version });
+    res.status(201).json(maskRow(row));
+  } catch (e) {
+    if (isUniqueViolation(e)) throw conflict('A profile with that name already exists');
     throw e;
   }
 });
@@ -92,19 +91,27 @@ router.post('/credentials', requirePermission(P.CREDENTIALS_MANAGE), async (req,
 router.put('/credentials/:id', requirePermission(P.CREDENTIALS_MANAGE), async (req, res) => {
   const { id } = parse(intParam, req.params);
   const c = parse(credSchema, req.body);
-  const { rows } = await query(
-    'UPDATE snmp_credentials SET name=$2, version=$3, port=$4, secret_enc=$5 WHERE id=$1 RETURNING *',
-    [id, c.name, c.version, c.port, encryptJson(secretOf(c))],
-  );
-  if (!rows[0]) throw notFound('Credential profile');
+  let row;
+  try {
+    row = await prisma.snmpCredential.update({
+      where: { id },
+      data: { name: c.name, version: c.version, port: c.port, secret_enc: encryptJson(secretOf(c)) },
+      include: { _count: { select: { devices: true } } },
+    });
+  } catch (e) {
+    if (isNotFound(e)) throw notFound('Credential profile');
+    if (isUniqueViolation(e)) throw conflict('A profile with that name already exists');
+    throw e;
+  }
   await audit(req, 'credential.update', 'snmp_credential', id, { name: c.name, version: c.version });
-  res.json(maskRow(rows[0]));
+  const { _count, ...updated } = row;
+  res.json(maskRow({ ...updated, device_count: _count.devices }));
 });
 
 router.delete('/credentials/:id', requirePermission(P.CREDENTIALS_MANAGE), async (req, res) => {
   const { id } = parse(intParam, req.params);
-  const { rowCount } = await query('DELETE FROM snmp_credentials WHERE id=$1', [id]);
-  if (!rowCount) throw notFound('Credential profile');
+  const { count } = await prisma.snmpCredential.deleteMany({ where: { id } });
+  if (!count) throw notFound('Credential profile');
   await audit(req, 'credential.delete', 'snmp_credential', id);
   res.status(204).end();
 });
@@ -113,8 +120,7 @@ router.delete('/credentials/:id', requirePermission(P.CREDENTIALS_MANAGE), async
 router.post('/credentials/:id/test', requirePermission(P.DISCOVERY_RUN), async (req, res) => {
   const { id } = parse(intParam, req.params);
   const { ip } = parse(z.object({ ip: z.string().refine((v) => net.isIPv4(v), 'Must be an IPv4 address') }), req.body);
-  const exists = await query('SELECT 1 FROM snmp_credentials WHERE id=$1', [id]);
-  if (!exists.rowCount) throw notFound('Credential profile');
+  if (!(await prisma.snmpCredential.count({ where: { id } }))) throw notFound('Credential profile');
   const cred = await getCredential(id);
   if (!cred) return res.json({ ok: false, error: `This profile ${UNREADABLE_HINT}` });
   const s = new SnmpSession(ip, cred);
@@ -132,25 +138,44 @@ router.post('/credentials/:id/test', requirePermission(P.DISCOVERY_RUN), async (
 // ---------------- Discovery jobs ----------------
 
 router.get('/jobs', requirePermission(P.DISCOVERY_READ), async (_req, res) => {
-  const { rows } = await query(
-    `SELECT j.*, u.email AS created_by_email FROM discovery_jobs j
-       LEFT JOIN users u ON u.id = j.created_by ORDER BY j.created_at DESC LIMIT 50`,
-  );
-  res.json(rows);
+  const jobs = await prisma.discoveryJob.findMany({
+    include: { creator: { select: { email: true } } },
+    orderBy: { created_at: 'desc' },
+    take: 50,
+  });
+  res.json(jobs.map(({ creator, ...j }) => ({ ...j, created_by_email: creator?.email ?? null })));
 });
 
 router.get('/jobs/:id', requirePermission(P.DISCOVERY_READ), async (req, res) => {
   const { id } = parse(uuidParam, req.params);
-  const { rows } = await query('SELECT * FROM discovery_jobs WHERE id=$1', [id]);
-  if (!rows[0]) throw notFound('Discovery job');
-  const results = await query(
-    `SELECT r.id, host(r.ip) AS ip, r.device_id, r.responded, r.is_new, r.source, r.sys_name, r.sys_descr,
-            d.device_type, d.vendor
-       FROM discovery_results r LEFT JOIN devices d ON d.id = r.device_id
-      WHERE r.job_id=$1 ORDER BY r.ip`,
-    [id],
-  );
-  res.json({ ...rows[0], results: results.rows });
+  const job = await prisma.discoveryJob.findUnique({
+    where: { id },
+    include: {
+      results: {
+        select: {
+          id: true,
+          ip: true,
+          device_id: true,
+          responded: true,
+          is_new: true,
+          source: true,
+          sys_name: true,
+          sys_descr: true,
+          device: { select: { device_type: true, vendor: true } },
+        },
+        orderBy: { ip: 'asc' },
+      },
+    },
+  });
+  if (!job) throw notFound('Discovery job');
+  res.json({
+    ...job,
+    results: job.results.map(({ device, ...r }) => ({
+      ...r,
+      device_type: device?.device_type ?? null,
+      vendor: device?.vendor ?? null,
+    })),
+  });
 });
 
 router.post('/jobs', requirePermission(P.DISCOVERY_RUN), async (req, res) => {
@@ -171,18 +196,23 @@ router.post('/jobs', requirePermission(P.DISCOVERY_RUN), async (req, res) => {
   }
   if (!hosts) throw badRequest('No hosts to scan');
 
-  const running = await query<{ n: number }>(`SELECT count(*)::int AS n FROM discovery_jobs WHERE status IN ('queued','running')`);
-  if (running.rows[0].n >= 2) throw conflict('Two discovery scans are already running; wait for one to finish');
+  const running = await prisma.discoveryJob.count({ where: { status: { in: ['queued', 'running'] } } });
+  if (running >= 2) throw conflict('Two discovery scans are already running; wait for one to finish');
 
-  const { rows } = await query(
-    `INSERT INTO discovery_jobs(targets, credential_ids, harvest_arp, ping_sweep, total_hosts, created_by)
-     VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-    [b.targets, b.credentialIds, b.harvestArp, b.pingSweep, hosts, req.user!.id],
-  );
-  await audit(req, 'discovery.start', 'discovery_job', rows[0].id, b);
+  const job = await prisma.discoveryJob.create({
+    data: {
+      targets: b.targets,
+      credential_ids: b.credentialIds,
+      harvest_arp: b.harvestArp,
+      ping_sweep: b.pingSweep,
+      total_hosts: hosts,
+      created_by: req.user!.id,
+    },
+  });
+  await audit(req, 'discovery.start', 'discovery_job', job.id, b);
   // Fire and forget; progress is persisted on the job row
-  void runDiscoveryJob(rows[0].id).catch((err) => logger.error({ err }, 'discovery crashed'));
-  res.status(202).json(rows[0]);
+  void runDiscoveryJob(job.id).catch((err) => logger.error({ err }, 'discovery crashed'));
+  res.status(202).json(job);
 });
 
 router.post('/jobs/:id/cancel', requirePermission(P.DISCOVERY_RUN), async (req, res) => {

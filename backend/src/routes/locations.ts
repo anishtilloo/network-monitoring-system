@@ -1,29 +1,51 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { query } from '../db/pool.js';
+import { isNotFound, isUniqueViolation, prisma } from '../db/prisma.js';
 import { requirePermission } from '../middleware/auth.js';
 import { P } from '../rbac/permissions.js';
 import { audit } from '../services/audit.js';
 import { conflict, intParam, notFound, parse } from '../utils/http.js';
+import { round } from '../utils/math.js';
 
 const router = Router();
 
 /** Locations with device health roll-up, used by the map. */
 router.get('/', requirePermission(P.LOCATIONS_READ), async (_req, res) => {
-  const { rows } = await query(`
-    SELECT l.id, l.name, l.address, l.latitude, l.longitude, l.created_at,
-           count(d.id)::int                                   AS device_count,
-           count(d.id) FILTER (WHERE d.status = 'up')::int    AS up_count,
-           count(d.id) FILTER (WHERE d.status = 'down')::int  AS down_count,
-           round(avg(d.cpu_pct)::numeric, 1)                  AS avg_cpu,
-           round(avg(d.mem_pct)::numeric, 1)                  AS avg_mem,
-           COALESCE(sum(d.rx_bps), 0)                         AS rx_bps,
-           COALESCE(sum(d.tx_bps), 0)                         AS tx_bps
-      FROM locations l
-      LEFT JOIN devices d ON d.location_id = l.id
-     GROUP BY l.id
-     ORDER BY l.name`);
-  res.json(rows);
+  const located = { location_id: { not: null } };
+  const [locations, stats, byStatus] = await Promise.all([
+    prisma.location.findMany({ orderBy: { name: 'asc' } }),
+    prisma.device.groupBy({
+      by: ['location_id'],
+      where: located,
+      _count: { _all: true },
+      _avg: { cpu_pct: true, mem_pct: true },
+      _sum: { rx_bps: true, tx_bps: true },
+    }),
+    prisma.device.groupBy({
+      by: ['location_id', 'status'],
+      where: { ...located, status: { in: ['up', 'down'] } },
+      _count: { _all: true },
+    }),
+  ]);
+  const statsBy = new Map(stats.map((s) => [s.location_id, s]));
+  const countOf = (locationId: number, status: string) =>
+    byStatus.find((s) => s.location_id === locationId && s.status === status)?._count._all ?? 0;
+
+  res.json(
+    locations.map((l) => {
+      const s = statsBy.get(l.id);
+      return {
+        ...l,
+        device_count: s?._count._all ?? 0,
+        up_count: countOf(l.id, 'up'),
+        down_count: countOf(l.id, 'down'),
+        avg_cpu: round(s?._avg.cpu_pct, 1),
+        avg_mem: round(s?._avg.mem_pct, 1),
+        rx_bps: s?._sum.rx_bps ?? 0,
+        tx_bps: s?._sum.tx_bps ?? 0,
+      };
+    }),
+  );
 });
 
 const body = z.object({
@@ -36,14 +58,13 @@ const body = z.object({
 router.post('/', requirePermission(P.LOCATIONS_WRITE), async (req, res) => {
   const b = parse(body, req.body);
   try {
-    const { rows } = await query(
-      'INSERT INTO locations(name, address, latitude, longitude) VALUES ($1,$2,$3,$4) RETURNING *',
-      [b.name, b.address, b.latitude ?? null, b.longitude ?? null],
-    );
-    await audit(req, 'location.create', 'location', rows[0].id, b);
-    res.status(201).json(rows[0]);
-  } catch (e: any) {
-    if (e.code === '23505') throw conflict('A location with that name already exists');
+    const location = await prisma.location.create({
+      data: { name: b.name, address: b.address, latitude: b.latitude ?? null, longitude: b.longitude ?? null },
+    });
+    await audit(req, 'location.create', 'location', location.id, b);
+    res.status(201).json(location);
+  } catch (e) {
+    if (isUniqueViolation(e)) throw conflict('A location with that name already exists');
     throw e;
   }
 });
@@ -51,24 +72,26 @@ router.post('/', requirePermission(P.LOCATIONS_WRITE), async (req, res) => {
 router.patch('/:id', requirePermission(P.LOCATIONS_WRITE), async (req, res) => {
   const { id } = parse(intParam, req.params);
   const b = parse(body.partial(), req.body);
-  const { rows } = await query(
-    `UPDATE locations SET
-        name = COALESCE($1, name),
-        address = COALESCE($2, address),
-        latitude = CASE WHEN $5 THEN $3 ELSE latitude END,
-        longitude = CASE WHEN $5 THEN $4 ELSE longitude END
-      WHERE id = $6 RETURNING *`,
-    [b.name ?? null, b.address ?? null, b.latitude ?? null, b.longitude ?? null, 'latitude' in b || 'longitude' in b, id],
-  );
-  if (!rows[0]) throw notFound('Location');
-  await audit(req, 'location.update', 'location', id, b);
-  res.json(rows[0]);
+  // Coordinates are set together: sending either one updates both
+  const coords = 'latitude' in b || 'longitude' in b ? { latitude: b.latitude ?? null, longitude: b.longitude ?? null } : {};
+  try {
+    const location = await prisma.location.update({
+      where: { id },
+      data: { name: b.name, address: b.address, ...coords },
+    });
+    await audit(req, 'location.update', 'location', id, b);
+    res.json(location);
+  } catch (e) {
+    if (isNotFound(e)) throw notFound('Location');
+    if (isUniqueViolation(e)) throw conflict('A location with that name already exists');
+    throw e;
+  }
 });
 
 router.delete('/:id', requirePermission(P.LOCATIONS_WRITE), async (req, res) => {
   const { id } = parse(intParam, req.params);
-  const { rowCount } = await query('DELETE FROM locations WHERE id=$1', [id]);
-  if (!rowCount) throw notFound('Location');
+  const { count } = await prisma.location.deleteMany({ where: { id } });
+  if (!count) throw notFound('Location');
   await audit(req, 'location.delete', 'location', id);
   res.status(204).end();
 });

@@ -1,5 +1,5 @@
 import { config } from '../config.js';
-import { pool, query } from '../db/pool.js';
+import { prisma, type Prisma } from '../db/prisma.js';
 import { mapLimit } from '../utils/cidr.js';
 import { logger } from '../utils/logger.js';
 import { getCredential } from './credentials.js';
@@ -174,19 +174,19 @@ export function rate(
 export async function resolveLocationId(sysLocation: string | null): Promise<number | null> {
   const loc = sysLocation?.trim();
   if (!loc || /^(unknown|sitting on the dock of the bay|not set)$/i.test(loc)) return null;
-  const { rows } = await query<{ id: number }>(
-    `SELECT id FROM locations WHERE lower(name)=lower($1)
-      UNION ALL
-     SELECT id FROM locations WHERE $1 ILIKE '%' || name || '%'
-     LIMIT 1`,
-    [loc],
-  );
-  if (rows[0]) return rows[0].id;
-  const ins = await query<{ id: number }>(
-    'INSERT INTO locations(name) VALUES ($1) ON CONFLICT (name) DO UPDATE SET name=EXCLUDED.name RETURNING id',
-    [loc.slice(0, 120)],
-  );
-  return ins.rows[0].id;
+  const exact = await prisma.location.findFirst({
+    where: { name: { equals: loc, mode: 'insensitive' } },
+    select: { id: true },
+  });
+  if (exact) return exact.id;
+  // Otherwise an existing site whose name appears inside sysLocation ("Mumbai Office, rack 4" -> "Mumbai Office")
+  const lower = loc.toLowerCase();
+  const sites = await prisma.location.findMany({ select: { id: true, name: true }, orderBy: { id: 'asc' } });
+  const partial = sites.find((l) => l.name && lower.includes(l.name.toLowerCase()));
+  if (partial) return partial.id;
+  const name = loc.slice(0, 120);
+  const created = await prisma.location.upsert({ where: { name }, create: { name }, update: {}, select: { id: true } });
+  return created.id;
 }
 
 export interface PollResult {
@@ -206,16 +206,24 @@ export interface PollResult {
 /** Record a reachability-only result (no SNMP data). */
 async function recordReachability(deviceId: string, r: Reachability, snmpReachable: boolean | null) {
   const now = new Date();
-  await query(
-    `UPDATE devices SET status=$2, latency_ms=$3, reach_method=$4, snmp_reachable=$5, last_polled_at=$6,
-            last_seen_at=CASE WHEN $2='up' THEN $6 ELSE last_seen_at END,
-            rx_bps=CASE WHEN $2='up' THEN rx_bps END, tx_bps=CASE WHEN $2='up' THEN tx_bps END, updated_at=now()
-      WHERE id=$1`,
-    [deviceId, r.up ? 'up' : 'down', r.rttMs, r.method, snmpReachable, now],
-  );
-  await query('INSERT INTO device_metrics(device_id, ts, latency_ms, up) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING', [
-    deviceId, now, r.rttMs, r.up,
-  ]);
+  await prisma.device.update({
+    where: { id: deviceId },
+    data: {
+      status: r.up ? 'up' : 'down',
+      latency_ms: r.rttMs,
+      reach_method: r.method,
+      snmp_reachable: snmpReachable,
+      last_polled_at: now,
+      updated_at: now,
+      // Up: refresh last-seen and keep the last traffic figures. Down: traffic is unknown.
+      ...(r.up ? { last_seen_at: now } : { rx_bps: null, tx_bps: null }),
+    },
+    select: { id: true },
+  });
+  await prisma.deviceMetric.createMany({
+    data: [{ device_id: deviceId, ts: now, latency_ms: r.rttMs, up: r.up }],
+    skipDuplicates: true,
+  });
 }
 
 /**
@@ -223,11 +231,10 @@ async function recordReachability(deviceId: string, r: Reachability, snmpReachab
  * adds CPU, memory and interface data. A device that pings but ignores SNMP stays "up".
  */
 export async function pollDevice(deviceId: string, credOverride?: SnmpCredential): Promise<PollResult> {
-  const { rows } = await query<{ ip: string; credential_id: number | null; location_id: number | null; snmp_enabled: boolean }>(
-    'SELECT host(ip) AS ip, credential_id, location_id, snmp_enabled FROM devices WHERE id=$1',
-    [deviceId],
-  );
-  const dev = rows[0];
+  const dev = await prisma.device.findUnique({
+    where: { id: deviceId },
+    select: { ip: true, credential_id: true, location_id: true, snmp_enabled: true, hostname: true, device_type: true },
+  });
   if (!dev) return { deviceId, up: false, error: 'not found' };
   const reachP = checkReachability(dev.ip);
 
@@ -272,102 +279,132 @@ export async function pollDevice(deviceId: string, credOverride?: SnmpCredential
     const now = new Date();
 
     // Previous counters for rate calculation
-    const prev = await query<{
-      if_index: number;
-      last_in_octets: string | null;
-      last_out_octets: string | null;
-      last_counter_hc: boolean | null;
-      last_counter_at: Date | null;
-    }>('SELECT if_index, last_in_octets::text, last_out_octets::text, last_counter_hc, last_counter_at FROM interfaces WHERE device_id=$1', [
-      deviceId,
-    ]);
-    const prevBy = new Map(prev.rows.map((r) => [r.if_index, r]));
+    const prev = await prisma.interface.findMany({
+      where: { device_id: deviceId },
+      select: { if_index: true, last_in_octets: true, last_out_octets: true, last_counter_hc: true, last_counter_at: true },
+    });
+    const prevBy = new Map(prev.map((r) => [r.if_index, r]));
+    const toBig = (d: Prisma.Decimal | null) => (d != null ? BigInt(d.toFixed()) : null);
+
+    const cls = classifyDevice(sys);
+    // Resolved before the transaction so it never waits on a second pool connection
+    const locationId = dev.location_id ?? (await resolveLocationId(sys.sysLocation));
+    const memPct = mem && mem.total ? (mem.used / mem.total) * 100 : null;
 
     let rxTotal = 0;
     let txTotal = 0;
     let haveRates = false;
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      for (const i of ifaces) {
-        const p = prevBy.get(i.ifIndex);
-        const secs = p?.last_counter_at ? (now.getTime() - p.last_counter_at.getTime()) / 1000 : 0;
-        const pIn = p?.last_in_octets != null ? BigInt(p.last_in_octets) : null;
-        const pOut = p?.last_out_octets != null ? BigInt(p.last_out_octets) : null;
-        const inBps = rate(pIn, i.inOctets, secs, i.hc, p?.last_counter_hc ?? null, i.speedBps);
-        const outBps = rate(pOut, i.outOctets, secs, i.hc, p?.last_counter_hc ?? null, i.speedBps);
+    await prisma.$transaction(
+      async (tx) => {
+        const ifMetrics: Prisma.InterfaceMetricCreateManyInput[] = [];
+        for (const i of ifaces) {
+          const p = prevBy.get(i.ifIndex);
+          const secs = p?.last_counter_at ? (now.getTime() - p.last_counter_at.getTime()) / 1000 : 0;
+          const inBps = rate(toBig(p?.last_in_octets ?? null), i.inOctets, secs, i.hc, p?.last_counter_hc ?? null, i.speedBps);
+          const outBps = rate(toBig(p?.last_out_octets ?? null), i.outOctets, secs, i.hc, p?.last_counter_hc ?? null, i.speedBps);
 
-        if (i.type !== IF_TYPE_LOOPBACK && (inBps != null || outBps != null)) {
-          haveRates = true;
-          rxTotal += inBps ?? 0;
-          txTotal += outBps ?? 0;
+          if (i.type !== IF_TYPE_LOOPBACK && (inBps != null || outBps != null)) {
+            haveRates = true;
+            rxTotal += inBps ?? 0;
+            txTotal += outBps ?? 0;
+          }
+
+          const fields = {
+            name: i.name,
+            descr: i.descr,
+            alias: i.alias,
+            mac_address: i.mac,
+            speed_bps: i.speedBps,
+            admin_status: i.admin,
+            oper_status: i.oper,
+            in_bps: inBps,
+            out_bps: outBps,
+            last_in_octets: i.inOctets?.toString() ?? null,
+            last_out_octets: i.outOctets?.toString() ?? null,
+            last_counter_hc: i.hc,
+            last_counter_at: now,
+            updated_at: now,
+          };
+          const { id: interfaceId } = await tx.interface.upsert({
+            where: { device_id_if_index: { device_id: deviceId, if_index: i.ifIndex } },
+            create: { ...fields, device_id: deviceId, if_index: i.ifIndex },
+            update: fields,
+            select: { id: true },
+          });
+          if (inBps != null || outBps != null) {
+            ifMetrics.push({
+              interface_id: interfaceId,
+              ts: now,
+              in_bps: inBps,
+              out_bps: outBps,
+              in_errors: i.inErrors,
+              out_errors: i.outErrors,
+            });
+          }
+        }
+        if (ifMetrics.length) await tx.interfaceMetric.createMany({ data: ifMetrics, skipDuplicates: true });
+        // Drop interfaces that disappeared from the agent
+        if (ifaces.length) {
+          await tx.interface.deleteMany({
+            where: { device_id: deviceId, if_index: { notIn: ifaces.map((i) => i.ifIndex) } },
+          });
         }
 
-        const { rows: ir } = await client.query<{ id: number }>(
-          `INSERT INTO interfaces(device_id, if_index, name, descr, alias, mac_address, speed_bps, admin_status, oper_status,
-                                  in_bps, out_bps, last_in_octets, last_out_octets, last_counter_hc, last_counter_at, updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,now())
-           ON CONFLICT (device_id, if_index) DO UPDATE SET
-             name=EXCLUDED.name, descr=EXCLUDED.descr, alias=EXCLUDED.alias, mac_address=EXCLUDED.mac_address,
-             speed_bps=EXCLUDED.speed_bps, admin_status=EXCLUDED.admin_status, oper_status=EXCLUDED.oper_status,
-             in_bps=EXCLUDED.in_bps, out_bps=EXCLUDED.out_bps, last_in_octets=EXCLUDED.last_in_octets,
-             last_out_octets=EXCLUDED.last_out_octets, last_counter_hc=EXCLUDED.last_counter_hc,
-             last_counter_at=EXCLUDED.last_counter_at, updated_at=now()
-           RETURNING id`,
-          [
-            deviceId, i.ifIndex, i.name, i.descr, i.alias, i.mac, i.speedBps, i.admin, i.oper,
-            inBps, outBps, i.inOctets?.toString() ?? null, i.outOctets?.toString() ?? null, i.hc, now,
+        const rx = haveRates ? rxTotal : null;
+        const tx_ = haveRates ? txTotal : null;
+        await tx.deviceMetric.createMany({
+          data: [
+            {
+              device_id: deviceId,
+              ts: now,
+              cpu_pct: cpu,
+              mem_pct: memPct,
+              mem_used_bytes: mem ? Math.round(mem.used) : null,
+              mem_total_bytes: mem ? Math.round(mem.total) : null,
+              rx_bps: rx,
+              tx_bps: tx_,
+              latency_ms: latencyMs,
+              up: true,
+            },
           ],
-        );
-        if (inBps != null || outBps != null) {
-          await client.query(
-            `INSERT INTO interface_metrics(interface_id, ts, in_bps, out_bps, in_errors, out_errors)
-             VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
-            [ir[0].id, now, inBps, outBps, i.inErrors, i.outErrors],
-          );
-        }
-      }
-      // Drop interfaces that disappeared from the agent
-      if (ifaces.length) {
-        await client.query('DELETE FROM interfaces WHERE device_id=$1 AND NOT (if_index = ANY($2::int[]))', [
-          deviceId,
-          ifaces.map((i) => i.ifIndex),
-        ]);
-      }
+          skipDuplicates: true,
+        });
 
-      const memPct = mem && mem.total ? (mem.used / mem.total) * 100 : null;
-      const rx = haveRates ? rxTotal : null;
-      const tx = haveRates ? txTotal : null;
-      await client.query(
-        `INSERT INTO device_metrics(device_id, ts, cpu_pct, mem_pct, mem_used_bytes, mem_total_bytes, rx_bps, tx_bps, latency_ms, up)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE) ON CONFLICT DO NOTHING`,
-        [deviceId, now, cpu, memPct, mem?.used ?? null, mem?.total ?? null, rx, tx, latencyMs],
-      );
-
-      const cls = classifyDevice(sys);
-      const locationId = dev.location_id ?? (await resolveLocationId(sys.sysLocation));
-      await client.query(
-        `UPDATE devices SET status='up', sys_name=$2, sys_descr=$3, sys_object_id=$4, sys_contact=$5, sys_location=$6,
-                hostname=COALESCE(hostname, $2), vendor=COALESCE($7, vendor),
-                device_type=CASE WHEN device_type='unknown' THEN $8 ELSE device_type END,
-                snmp_reachable=TRUE, reach_method='snmp', uptime_seconds=$9, cpu_pct=$10, mem_pct=$11, rx_bps=$12, tx_bps=$13, latency_ms=$14,
-                location_id=$15, credential_id=COALESCE(credential_id, $16),
-                last_polled_at=$17, last_seen_at=$17, updated_at=now()
-          WHERE id=$1`,
-        [
-          deviceId, sys.sysName, sys.sysDescr, sys.sysObjectID, sys.sysContact, sys.sysLocation,
-          cls.vendor, cls.type, sys.uptimeSeconds, cpu, memPct, rx, tx, latencyMs, locationId, cred.id, now,
-        ],
-      );
-      await client.query('COMMIT');
-      void reachP.catch(() => {});
-      return { deviceId, up: true, mode: 'snmp', snmp: true, cpu, memPct, rxBps: rx, txBps: tx, latencyMs, interfaces: ifaces.length };
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
-    } finally {
-      client.release();
-    }
+        await tx.device.update({
+          where: { id: deviceId },
+          data: {
+            status: 'up',
+            sys_name: sys.sysName,
+            sys_descr: sys.sysDescr,
+            sys_object_id: sys.sysObjectID,
+            sys_contact: sys.sysContact,
+            sys_location: sys.sysLocation,
+            hostname: dev.hostname ?? sys.sysName,
+            vendor: cls.vendor ?? undefined,
+            device_type: dev.device_type === 'unknown' ? cls.type : undefined,
+            snmp_reachable: true,
+            reach_method: 'snmp',
+            uptime_seconds: sys.uptimeSeconds,
+            cpu_pct: cpu,
+            mem_pct: memPct,
+            rx_bps: rx,
+            tx_bps: tx_,
+            latency_ms: latencyMs,
+            location_id: locationId,
+            credential_id: dev.credential_id ?? cred.id,
+            last_polled_at: now,
+            last_seen_at: now,
+            updated_at: now,
+          },
+          select: { id: true },
+        });
+      },
+      { timeout: 30_000 },
+    );
+    void reachP.catch(() => {});
+    const rx = haveRates ? rxTotal : null;
+    const tx = haveRates ? txTotal : null;
+    return { deviceId, up: true, mode: 'snmp', snmp: true, cpu, memPct, rxBps: rx, txBps: tx, latencyMs, interfaces: ifaces.length };
   } finally {
     s.close();
   }
@@ -387,9 +424,10 @@ export async function pollAll() {
   running = true;
   const started = Date.now();
   try {
-    const { rows } = await query<{ id: string }>(
-      'SELECT id FROM devices ORDER BY last_polled_at NULLS FIRST',
-    );
+    const rows = await prisma.device.findMany({
+      select: { id: true },
+      orderBy: { last_polled_at: { sort: 'asc', nulls: 'first' } },
+    });
     let up = 0;
     await mapLimit(rows, config.POLL_CONCURRENCY, async ({ id }) => {
       try {
@@ -406,11 +444,12 @@ export async function pollAll() {
 }
 
 async function enforceRetention() {
-  const days = config.METRICS_RETENTION_DAYS;
-  const a = await query(`DELETE FROM device_metrics WHERE ts < now() - make_interval(days => $1)`, [days]);
-  const b = await query(`DELETE FROM interface_metrics WHERE ts < now() - make_interval(days => $1)`, [days]);
-  await query(`DELETE FROM refresh_tokens WHERE expires_at < now() - interval '1 day'`);
-  if (a.rowCount || b.rowCount) logger.info({ device: a.rowCount, iface: b.rowCount }, 'pruned old metrics');
+  const DAY = 24 * 3600 * 1000;
+  const cutoff = new Date(Date.now() - config.METRICS_RETENTION_DAYS * DAY);
+  const a = await prisma.deviceMetric.deleteMany({ where: { ts: { lt: cutoff } } });
+  const b = await prisma.interfaceMetric.deleteMany({ where: { ts: { lt: cutoff } } });
+  await prisma.refreshToken.deleteMany({ where: { expires_at: { lt: new Date(Date.now() - DAY) } } });
+  if (a.count || b.count) logger.info({ device: a.count, iface: b.count }, 'pruned old metrics');
 }
 
 export function startPoller() {

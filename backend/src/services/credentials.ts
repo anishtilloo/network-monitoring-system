@@ -1,15 +1,7 @@
-import { query } from '../db/pool.js';
+import { prisma } from '../db/prisma.js';
 import { decryptJson } from '../utils/crypto.js';
 import { logger } from '../utils/logger.js';
 import type { SnmpCredential, SnmpSecret } from './snmp/client.js';
-
-interface Row {
-  id: number;
-  name: string;
-  version: '1' | '2c' | '3';
-  port: number;
-  secret_enc: string;
-}
 
 export const UNREADABLE_HINT =
   'was saved with a different APP_ENCRYPTION_KEY and cannot be decrypted. Edit the profile and re-enter its community / keys.';
@@ -26,7 +18,7 @@ export function tryDecryptSecret(secretEnc: string): SnmpSecret | null {
 /** Load profiles in the caller's order (the order they are tried), separating unreadable ones. */
 export async function loadCredentials(ids: number[]): Promise<{ creds: SnmpCredential[]; unreadable: string[] }> {
   if (!ids.length) return { creds: [], unreadable: [] };
-  const { rows } = await query<Row>('SELECT * FROM snmp_credentials WHERE id = ANY($1)', [ids]);
+  const rows = await prisma.snmpCredential.findMany({ where: { id: { in: ids } } });
   const byId = new Map(rows.map((r) => [r.id, r]));
   const creds: SnmpCredential[] = [];
   const unreadable: string[] = [];
@@ -39,7 +31,7 @@ export async function loadCredentials(ids: number[]): Promise<{ creds: SnmpCrede
       logger.warn({ credentialId: r.id, name: r.name }, `SNMP credential ${UNREADABLE_HINT}`);
       continue;
     }
-    creds.push({ id: r.id, name: r.name, version: r.version, port: r.port, secret });
+    creds.push({ id: r.id, name: r.name, version: r.version as SnmpCredential['version'], port: r.port, secret });
   }
   return { creds, unreadable };
 }

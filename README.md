@@ -6,7 +6,7 @@ An admin platform for monitoring a network: it **discovers devices over SNMP**, 
 | --------- | --------------------------------------------------------------------- |
 | UI        | Nuxt 4 (Vue 3, TypeScript), ECharts, Leaflet                          |
 | API       | Express 5 + TypeScript, `net-snmp`, zod, JWT                          |
-| Database  | PostgreSQL 16                                                         |
+| Database  | PostgreSQL 16, accessed through Prisma 7 (`@prisma/adapter-pg`)         |
 | Runtime   | Docker Compose (db, api, web + optional SNMP simulators)              |
 
 ```
@@ -44,7 +44,7 @@ This adds three real `net-snmp` agents (`core-rtr-01`, `acc-sw-mum-01`, `app-srv
 ```bash
 docker compose up -d db
 
-cd backend  && npm install && npm run dev     # API on :4000 (migrates + seeds on boot)
+cd backend  && npm install && npm run dev     # API on :4000 (migrates + seeds on boot; Node ≥ 20.19)
 cd frontend && npm install && npm run dev     # UI on :3000, proxies /api to :4000
 ```
 
@@ -150,12 +150,25 @@ API-only extras: `SNMP_TIMEOUT_MS` (1500), `SNMP_RETRIES` (1), `POLL_CONCURRENCY
 
 - The API container sends SNMP over UDP 161 through Docker's normal outbound NAT, so it can reach devices on your LAN. This includes Docker Desktop on macOS. Make sure device ACLs allow the **Docker host's IP**.
 - On Linux you can use `network_mode: host` on the `api` service if devices only accept SNMP from specific addresses.
-- Database migrations live in `backend/src/db/migrations` and run automatically on API start, with an advisory lock so it's safe with several replicas.
+- Database migrations live in `backend/prisma/migrations` and are applied with `prisma migrate deploy` on API start (`RUN_MIGRATIONS`). Prisma takes an advisory lock, so this is safe with several replicas. A database created before the move to Prisma is baselined automatically on first boot.
+
+## Database (Prisma)
+
+`backend/prisma/schema.prisma` is the source of truth for the schema. Model fields use the column names (snake_case), so API responses match the tables. The generated client is written to `backend/src/generated/prisma`, which is git-ignored. `npm run dev`, `build` and `typecheck` regenerate it.
+
+```bash
+cd backend
+# edit prisma/schema.prisma, then create and apply a migration against your dev DB:
+npm run db:migrate -- --name add_device_tags
+npm run db:studio            # browse data
+```
+
+All queries go through the Prisma client. The only raw SQL is in `src/db/timeseries.ts`, where the metric charts use Postgres `date_bin` bucketing. Prisma's query API has no equivalent for it, and those queries still use bound parameters.
 
 ## Project layout
 
 ```
-backend/   Express API — routes/, services/ (discovery, poller, snmp/), rbac/, db/migrations/
+backend/   Express API — routes/, services/ (discovery, poller, snmp/), rbac/, db/ (Prisma client, migrate/seed), prisma/ (schema, migrations)
 frontend/  Nuxt 4 app — app/pages, app/components, server/api/[...path].ts (proxy)
 snmp-sim/  net-snmp agent image used by the `demo` profile
 docker-compose.yml, .env.example

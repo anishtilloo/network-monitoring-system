@@ -1,7 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { config } from '../config.js';
-import { query } from '../db/pool.js';
+import { prisma } from '../db/prisma.js';
 import { HttpError } from '../utils/http.js';
 import type { Permission } from '../rbac/permissions.js';
 
@@ -36,33 +36,26 @@ export function signAccessToken(user: { id: string; email: string }) {
  * and deactivations take effect immediately rather than when the token expires.
  */
 export async function loadAuthUser(userId: string): Promise<AuthUser | null> {
-  const { rows } = await query<{
-    id: string;
-    email: string;
-    name: string;
-    is_active: boolean;
-    roles: string[] | null;
-    permissions: string[] | null;
-  }>(
-    `SELECT u.id, u.email, u.name, u.is_active,
-            array_remove(array_agg(DISTINCT r.name), NULL) AS roles,
-            array_remove(array_agg(DISTINCT rp.permission_key), NULL) AS permissions
-       FROM users u
-       LEFT JOIN user_roles ur ON ur.user_id = u.id
-       LEFT JOIN roles r ON r.id = ur.role_id
-       LEFT JOIN role_permissions rp ON rp.role_id = r.id
-      WHERE u.id = $1
-      GROUP BY u.id`,
-    [userId],
-  );
-  const u = rows[0];
+  const u = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      id: true,
+      email: true,
+      name: true,
+      is_active: true,
+      user_roles: {
+        select: { role: { select: { name: true, role_permissions: { select: { permission_key: true } } } } },
+        orderBy: { role: { name: 'asc' } },
+      },
+    },
+  });
   if (!u || !u.is_active) return null;
   return {
     id: u.id,
     email: u.email,
     name: u.name,
-    roles: u.roles ?? [],
-    permissions: new Set(u.permissions ?? []),
+    roles: u.user_roles.map((ur) => ur.role.name),
+    permissions: new Set(u.user_roles.flatMap((ur) => ur.role.role_permissions.map((rp) => rp.permission_key))),
   };
 }
 
