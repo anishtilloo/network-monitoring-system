@@ -44,12 +44,10 @@ const TYPE_COLORS: Record<string, string> = {
 const statusOption = computed(() => {
   const s = summary.value;
   if (!s) return {};
-  const managedUnknown = Math.max(0, s.total - s.up - s.down - s.unmanaged);
   const data = [
     { name: 'Up', value: s.up, itemStyle: { color: p.ok } },
     { name: 'Down', value: s.down, itemStyle: { color: p.crit } },
-    { name: 'Unknown', value: managedUnknown, itemStyle: { color: p.idle } },
-    { name: 'Unmanaged', value: s.unmanaged, itemStyle: { color: '#334155' } },
+    { name: 'Unknown', value: Math.max(0, s.total - s.up - s.down), itemStyle: { color: p.idle } },
   ].filter((d) => d.value > 0);
   return {
     tooltip: { trigger: 'item', backgroundColor: p.surface, borderColor: p.grid, textStyle: { color: '#e6ecf2' } },
@@ -96,8 +94,8 @@ const typeOption = computed(() => {
 const health = computed(() => {
   const s = summary.value;
   if (!s || !s.total) return null;
-  const managed = s.total - s.unmanaged;
-  return managed ? Math.round((s.up / managed) * 100) : null;
+  const checked = s.up + s.down;
+  return checked ? Math.round((s.up / checked) * 100) : null;
 });
 </script>
 
@@ -122,7 +120,7 @@ const health = computed(() => {
         <StatCard label="Devices" :value="summary.total">
           <span><span class="dot up" style="display: inline-block; margin-right: 5px" />{{ summary.up }} up</span>
           <span v-if="summary.down" style="color: var(--crit)">{{ summary.down }} down</span>
-          <span v-if="summary.unmanaged" class="muted">{{ summary.unmanaged }} unmanaged</span>
+          <span v-if="summary.unmanaged" class="muted">{{ summary.unmanaged }} ping-only</span>
         </StatCard>
         <StatCard
           label="Availability"
@@ -133,7 +131,7 @@ const health = computed(() => {
         <StatCard label="Avg CPU" :value="formatPct(summary.avg_cpu, 1)" :pct="summary.avg_cpu" />
         <StatCard label="Avg memory" :value="formatPct(summary.avg_mem, 1)" :pct="summary.avg_mem" />
         <StatCard label="Inbound" :value="formatBps(summary.rx_bps)" :sub="`Outbound ${formatBps(summary.tx_bps)}`" />
-        <StatCard label="Avg latency" :value="summary.avg_latency == null ? '—' : summary.avg_latency + ' ms'" sub="SNMP response time" />
+        <StatCard label="Avg latency" :value="formatMs(summary.avg_latency)" sub="ping / SNMP response time" />
       </div>
 
       <div class="grid g-main" style="margin-bottom: 16px">

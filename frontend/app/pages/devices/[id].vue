@@ -50,7 +50,13 @@ async function pollNow() {
   pollMsg.value = '';
   try {
     const r = await api(`/api/devices/${id}/poll`, { method: 'POST' });
-    pollMsg.value = r.up ? `Polled in ${r.latencyMs} ms · ${r.interfaces} interfaces` : `Poll failed: ${r.error}`;
+    pollMsg.value = !r.up
+      ? `Down — ${r.error}`
+      : r.mode === 'snmp'
+        ? `SNMP poll OK in ${r.latencyMs} ms · ${r.interfaces} interfaces`
+        : r.snmp === false
+          ? 'Online, but SNMP did not answer (see note below)'
+          : `Online · ${r.latencyMs ?? '?'} ms`;
     await Promise.all([loadDevice(), loadMetrics()]);
   } finally {
     polling.value = false;
@@ -119,7 +125,7 @@ async function remove() {
         <div>
           <div class="row" style="gap: 12px">
             <h1>{{ deviceName(device) }}</h1>
-            <StatusBadge :status="device.status" :managed="device.snmp_enabled" />
+            <StatusBadge :status="device.status" :managed="device.snmp_enabled" :snmp-reachable="device.snmp_reachable" />
           </div>
           <p>
             <span class="mono">{{ device.ip }}</span> · {{ DEVICE_TYPE_LABEL[device.device_type] }}
@@ -130,7 +136,7 @@ async function remove() {
         <div class="row">
           <span v-if="pollMsg" class="small muted">{{ pollMsg }}</span>
           <RangePicker v-if="device.snmp_enabled" v-model="range" />
-          <button v-if="auth.can('devices:write') && device.credential_id" class="btn" :disabled="polling" @click="pollNow">
+          <button v-if="auth.can('devices:write')" class="btn" :disabled="polling" @click="pollNow">
             <span v-if="polling" class="spinner" /><AppIcon v-else name="refresh" /> Poll now
           </button>
           <button v-if="auth.can('devices:write')" class="btn" @click="openEdit"><AppIcon name="edit" /> Edit</button>
@@ -138,11 +144,20 @@ async function remove() {
         </div>
       </div>
 
-      <div v-if="!device.snmp_enabled" class="card" style="padding: 16px; margin-bottom: 16px">
-        <strong>Not monitored.</strong>
+      <div v-if="!device.snmp_enabled" class="card note">
+        <strong>Ping-only monitoring.</strong>
         <span class="text-2">
-          This device was found via {{ device.discovered_via === 'arp' ? 'an ARP table' : 'manual entry' }} and has no SNMP
-          credential. Assign one with <em>Edit</em> to start collecting CPU, memory and bandwidth.
+          Found via {{ { arp: 'an ARP table', ping: 'a ping sweep', manual: 'manual entry', 'snmp-scan': 'SNMP' }[device.discovered_via as string] ?? device.discovered_via }}.
+          Up/down and latency come from ping (or a TCP probe). To also collect CPU, memory and bandwidth, the device must run an SNMP
+          agent; then assign a credential with <em>Edit</em>.
+        </span>
+      </div>
+      <div v-else-if="device.snmp_reachable === false" class="card note warn">
+        <strong>Online, but not answering SNMP.</strong>
+        <span class="text-2">
+          The device replies to {{ device.reach_method === 'tcp' ? 'TCP' : 'ping' }}, so it is up, but the SNMP request with
+          “{{ device.credential_name }}” got no answer. Usually SNMP is disabled on the device (phones, laptops and most home routers don't
+          run it), the community / v3 user is wrong, or a firewall blocks UDP 161. Use <em>Discovery → Test</em> to try credentials.
         </span>
       </div>
 
@@ -155,11 +170,11 @@ async function remove() {
           :sub="latest ? `${formatBytes(latest.mem_used)} of ${formatBytes(latest.mem_total)}` : undefined"
         />
         <StatCard label="Inbound" :value="formatBps(device.rx_bps)" :sub="`Outbound ${formatBps(device.tx_bps)}`" />
-        <StatCard label="Latency" :value="device.latency_ms != null ? device.latency_ms + ' ms' : '—'" :sub="`Polled ${timeAgo(device.last_polled_at)}`" />
+        <StatCard label="Latency" :value="formatMs(device.latency_ms)" :sub="`${({ icmp: 'Ping', tcp: 'TCP probe', snmp: 'SNMP' } as Record<string, string>)[device.reach_method] ?? 'Polled'} · ${timeAgo(device.last_polled_at)}`" />
         <StatCard label="Uptime" :value="formatUptime(device.uptime_seconds)" :sub="`${ifaces.length} interfaces`" />
       </div>
 
-      <template v-if="device.snmp_enabled && auth.can('metrics:read')">
+      <template v-if="device.snmp_enabled && device.snmp_reachable !== false && auth.can('metrics:read')">
         <div class="grid g-2" style="margin-bottom: 16px">
           <div class="card">
             <div class="card-head"><h3>CPU &amp; memory</h3></div>
@@ -270,7 +285,7 @@ async function remove() {
               </dl>
             </div>
           </div>
-          <div v-if="device.snmp_enabled && auth.can('metrics:read')" class="card">
+          <div v-if="auth.can('metrics:read')" class="card">
             <div class="card-head"><h3>Response time</h3></div>
             <div class="card-body">
               <TimeChart :points="metrics" kind="ms" :height="180" :series="[{ key: 'latency', name: 'Latency', color: p.lat }]" />
@@ -319,3 +334,17 @@ async function remove() {
     <div v-else class="empty"><div class="spinner" style="margin: 0 auto" /></div>
   </div>
 </template>
+
+<style scoped>
+.note {
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.note.warn {
+  border-color: rgba(245, 165, 36, 0.45);
+  background: rgba(245, 165, 36, 0.06);
+}
+</style>

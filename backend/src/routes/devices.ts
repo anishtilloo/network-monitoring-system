@@ -15,7 +15,7 @@ const DEVICE_TYPES = ['router', 'switch', 'firewall', 'server', 'access-point', 
 
 const LIST_SELECT = `
   SELECT d.id, host(d.ip) AS ip, d.hostname, d.display_name, d.sys_name, d.vendor, d.device_type, d.mac_address,
-         d.snmp_enabled, d.status, d.uptime_seconds, d.cpu_pct, d.mem_pct, d.rx_bps, d.tx_bps, d.latency_ms,
+         d.snmp_enabled, d.snmp_reachable, d.reach_method, d.status, d.uptime_seconds, d.cpu_pct, d.mem_pct, d.rx_bps, d.tx_bps, d.latency_ms,
          d.last_polled_at, d.last_seen_at, d.discovered_via, d.location_id, l.name AS location_name,
          d.credential_id, c.name AS credential_name, d.sys_location, d.created_at
     FROM devices d

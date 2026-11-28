@@ -7,6 +7,7 @@ import { classifyDevice } from './classify.js';
 import { loadCredentials, UNREADABLE_HINT } from './credentials.js';
 import { pollDevice, readSystem, resolveLocationId, type SystemInfo } from './poller.js';
 import { SnmpSession, toMac, type SnmpCredential } from './snmp/client.js';
+import { checkReachability } from './reachability.js';
 import { OID } from './snmp/oids.js';
 
 const cancelled = new Set<string>();
@@ -78,8 +79,8 @@ async function harvestArp(ip: string, cred: SnmpCredential): Promise<Map<string,
 
 export async function runDiscoveryJob(jobId: string) {
   active.add(jobId);
-  const { rows } = await query<{ targets: string[]; credential_ids: number[]; harvest_arp: boolean }>(
-    'SELECT targets, credential_ids, harvest_arp FROM discovery_jobs WHERE id=$1',
+  const { rows } = await query<{ targets: string[]; credential_ids: number[]; harvest_arp: boolean; ping_sweep: boolean }>(
+    'SELECT targets, credential_ids, harvest_arp, ping_sweep FROM discovery_jobs WHERE id=$1',
     [jobId],
   );
   const job = rows[0];
@@ -101,12 +102,38 @@ export async function runDiscoveryJob(jobId: string) {
     logger.info({ jobId, hosts: ips.length }, 'discovery started');
 
     const responders: { ip: string; id: string; cred: SnmpCredential }[] = [];
+    const unmanaged = new Map<string, string>(); // ip -> device id (found by ping / ARP, no SNMP)
     const progressTimer = setInterval(() => void flush().catch(() => {}), 1000);
 
     const scan = async (ip: string) => {
       const hit = await probe(ip, creds);
+      if (!hit) {
+        // No SNMP answer: is the host alive at all? (ping, then TCP)
+        if (job.ping_sweep && !unmanaged.has(ip)) {
+          const r = await checkReachability(ip, { timeoutMs: 1000 });
+          if (r.up) {
+            const { rows: d } = await query<{ id: string; is_new: boolean }>(
+              `INSERT INTO devices(ip, snmp_enabled, status, latency_ms, reach_method, discovered_via, last_seen_at, last_polled_at)
+               VALUES ($1,FALSE,'up',$2,$3,'ping',now(),now())
+               ON CONFLICT (ip) DO UPDATE SET status='up', latency_ms=EXCLUDED.latency_ms, reach_method=EXCLUDED.reach_method,
+                 snmp_reachable=CASE WHEN devices.snmp_enabled THEN FALSE ELSE devices.snmp_reachable END,
+                 last_seen_at=now(), last_polled_at=now()
+               RETURNING id, (xmax = 0) AS is_new`,
+              [ip, r.rttMs, r.method],
+            );
+            unmanaged.set(ip, d[0].id);
+            found++;
+            if (d[0].is_new) created++;
+            await query(
+              `INSERT INTO discovery_results(job_id, ip, device_id, responded, is_new, source) VALUES ($1,$2,$3,FALSE,$4,'ping')`,
+              [jobId, ip, d[0].id, d[0].is_new],
+            );
+          }
+        }
+        scanned++;
+        return;
+      }
       scanned++;
-      if (!hit) return;
       const { id, isNew } = await upsertSnmpDevice(ip, hit.cred, hit.sys);
       found++;
       if (isNew) created++;
@@ -138,7 +165,7 @@ export async function runDiscoveryJob(jobId: string) {
 
         const snmpIps = new Set(responders.map((r) => r.ip));
         for (const [nip, mac] of neighbours) {
-          if (snmpIps.has(nip)) {
+          if (snmpIps.has(nip) || unmanaged.has(nip)) {
             if (mac) await query('UPDATE devices SET mac_address=COALESCE(mac_address,$2) WHERE ip=$1', [nip, mac]);
             continue;
           }
@@ -149,6 +176,7 @@ export async function runDiscoveryJob(jobId: string) {
              RETURNING id, (xmax = 0) AS is_new`,
             [nip, mac],
           );
+          unmanaged.set(nip, d[0].id);
           found++;
           if (d[0].is_new) created++;
           await query(
@@ -166,9 +194,13 @@ export async function runDiscoveryJob(jobId: string) {
     await query(`UPDATE discovery_jobs SET status=$2, finished_at=now() WHERE id=$1`, [jobId, status]);
     logger.info({ jobId, scanned, found, created, status }, 'discovery finished');
 
-    // Take a first measurement of newly found SNMP devices so the UI has data immediately
+    // Take a first measurement so the UI has data immediately: full SNMP poll for responders,
+    // reachability check for ping/ARP-only devices (gives ARP neighbours a real up/down status)
     await mapLimit(responders, config.POLL_CONCURRENCY, async (r) => {
       await pollDevice(r.id, r.cred).catch((err) => logger.warn({ err, ip: r.ip }, 'initial poll failed'));
+    });
+    await mapLimit([...unmanaged.values()], config.POLL_CONCURRENCY, async (id) => {
+      await pollDevice(id).catch((err) => logger.warn({ err, deviceId: id }, 'initial reachability check failed'));
     });
   } catch (err) {
     logger.error({ err, jobId }, 'discovery failed');

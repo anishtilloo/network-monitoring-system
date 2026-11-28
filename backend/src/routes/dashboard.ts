@@ -39,7 +39,7 @@ router.get('/summary', requirePermission(P.DASHBOARD_READ), async (_req, res) =>
                    WHEN cpu_pct >= $1 THEN 'High CPU ' || round(cpu_pct::numeric) || '%'
                    ELSE 'High memory ' || round(mem_pct::numeric) || '%' END AS message
          FROM devices
-        WHERE snmp_enabled AND (status='down' OR cpu_pct >= $1 OR mem_pct >= $2)
+        WHERE status='down' OR (snmp_enabled AND (cpu_pct >= $1 OR mem_pct >= $2))
         ORDER BY (status='down') DESC, greatest(cpu_pct, mem_pct) DESC NULLS LAST
         LIMIT 20`,
       [CPU_WARN, MEM_WARN],

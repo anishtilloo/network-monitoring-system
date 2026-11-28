@@ -69,3 +69,8 @@ export const DEVICE_TYPE_LABEL: Record<string, string> = {
 
 export const deviceName = (d: { display_name?: string | null; hostname?: string | null; sys_name?: string | null; ip: string }) =>
   d.display_name || d.hostname || d.sys_name || d.ip;
+
+export function formatMs(v: number | null | undefined): string {
+  if (v == null) return '—';
+  return v < 1 ? '<1 ms' : `${v < 10 ? Number(v).toFixed(1) : Math.round(v)} ms`;
+}

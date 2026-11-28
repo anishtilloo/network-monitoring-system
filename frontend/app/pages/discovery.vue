@@ -31,7 +31,7 @@ async function openJob(j: any) {
 }
 
 // ---------- new scan ----------
-const scan = reactive({ targets: '', credentialIds: [] as number[], harvestArp: true });
+const scan = reactive({ targets: '', credentialIds: [] as number[], harvestArp: true, pingSweep: true });
 const scanError = ref('');
 const starting = ref(false);
 watch(credentials, (c) => {
@@ -47,7 +47,7 @@ async function startScan() {
       .filter(Boolean);
     const j = await api('/api/discovery/jobs', {
       method: 'POST',
-      body: { targets, credentialIds: scan.credentialIds, harvestArp: scan.harvestArp },
+      body: { targets, credentialIds: scan.credentialIds, harvestArp: scan.harvestArp, pingSweep: scan.pingSweep },
     });
     await loadJobs();
     await openJob(j);
@@ -159,6 +159,10 @@ async function runTest() {
               <span v-if="!credentials.length" class="hint">Add a credential profile below first.</span>
             </div>
             <label class="check">
+              <input v-model="scan.pingSweep" type="checkbox" />
+              <span>Ping sweep <span class="muted small">— also add hosts that are online but don't run SNMP</span></span>
+            </label>
+            <label class="check">
               <input v-model="scan.harvestArp" type="checkbox" />
               <span>Harvest ARP tables <span class="muted small">— finds hosts that don't speak SNMP</span></span>
             </label>
@@ -259,7 +263,7 @@ async function runTest() {
                     <div class="small muted truncate" style="max-width: 360px">{{ r.sys_descr }}</div>
                   </td>
                   <td class="text-2">{{ DEVICE_TYPE_LABEL[r.device_type] ?? '—' }}<div class="small muted">{{ r.vendor }}</div></td>
-                  <td><span class="badge" :class="r.source === 'snmp' ? 'ok' : ''">{{ r.source === 'snmp' ? 'SNMP' : 'ARP only' }}</span></td>
+                  <td><span class="badge" :class="r.source === 'snmp' ? 'ok' : ''">{{ ({ snmp: 'SNMP', ping: 'Ping only', arp: 'ARP only' } as Record<string, string>)[r.source] ?? r.source }}</span></td>
                   <td><span v-if="r.is_new" class="badge accent">new</span></td>
                 </tr>
               </tbody>

@@ -140,7 +140,7 @@ async function addDevice() {
                 <div style="font-weight: 500" class="truncate">{{ deviceName(d) }}</div>
                 <div class="mono small muted" style="white-space: nowrap">{{ d.ip }}<template v-if="d.vendor"> · {{ d.vendor }}</template></div>
               </td>
-              <td><StatusBadge :status="d.status" :managed="d.snmp_enabled" /></td>
+              <td><StatusBadge :status="d.status" :managed="d.snmp_enabled" :snmp-reachable="d.snmp_reachable" /></td>
               <td class="text-2">{{ DEVICE_TYPE_LABEL[d.device_type] ?? d.device_type }}</td>
               <td class="text-2">{{ d.location_name ?? '—' }}</td>
               <td><UtilMeter v-if="d.snmp_enabled" :value="d.cpu_pct" /><span v-else class="muted">—</span></td>
@@ -149,8 +149,8 @@ async function addDevice() {
                 <span style="color: var(--rx)">↓</span> {{ formatBps(d.rx_bps) }}<br />
                 <span style="color: var(--tx)">↑</span> {{ formatBps(d.tx_bps) }}
               </td>
-              <td class="r mono small">{{ d.latency_ms != null ? d.latency_ms + ' ms' : '—' }}</td>
-              <td class="r small muted">{{ d.snmp_enabled ? timeAgo(d.last_polled_at) : 'via ' + d.discovered_via }}</td>
+              <td class="r mono small" style="white-space: nowrap">{{ formatMs(d.latency_ms) }}</td>
+              <td class="r small muted">{{ d.last_polled_at ? timeAgo(d.last_polled_at) : 'via ' + d.discovered_via }}</td>
             </tr>
           </tbody>
         </table>

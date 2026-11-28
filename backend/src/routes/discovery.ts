@@ -159,6 +159,7 @@ router.post('/jobs', requirePermission(P.DISCOVERY_RUN), async (req, res) => {
       targets: z.array(z.string().min(1)).min(1).max(32),
       credentialIds: z.array(z.number().int()).min(1),
       harvestArp: z.boolean().default(true),
+      pingSweep: z.boolean().default(true),
     }),
     req.body,
   );
@@ -174,9 +175,9 @@ router.post('/jobs', requirePermission(P.DISCOVERY_RUN), async (req, res) => {
   if (running.rows[0].n >= 2) throw conflict('Two discovery scans are already running; wait for one to finish');
 
   const { rows } = await query(
-    `INSERT INTO discovery_jobs(targets, credential_ids, harvest_arp, total_hosts, created_by)
-     VALUES ($1,$2,$3,$4,$5) RETURNING *`,
-    [b.targets, b.credentialIds, b.harvestArp, hosts, req.user!.id],
+    `INSERT INTO discovery_jobs(targets, credential_ids, harvest_arp, ping_sweep, total_hosts, created_by)
+     VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+    [b.targets, b.credentialIds, b.harvestArp, b.pingSweep, hosts, req.user!.id],
   );
   await audit(req, 'discovery.start', 'discovery_job', rows[0].id, b);
   // Fire and forget; progress is persisted on the job row

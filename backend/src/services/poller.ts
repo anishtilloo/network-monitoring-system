@@ -6,6 +6,7 @@ import { getCredential } from './credentials.js';
 import { SnmpSession, isTimeout, toBigInt, toMac, toNum, toStr, type SnmpCredential } from './snmp/client.js';
 import { IF_OPER_STATUS, OID } from './snmp/oids.js';
 import { classifyDevice } from './classify.js';
+import { checkReachability, type Reachability } from './reachability.js';
 
 const IF_TYPE_LOOPBACK = 24;
 const TWO_32 = 2n ** 32n;
@@ -169,15 +170,6 @@ export function rate(
   return bps;
 }
 
-async function markDown(deviceId: string) {
-  const now = new Date();
-  await query(
-    `UPDATE devices SET status='down', last_polled_at=$2, rx_bps=NULL, tx_bps=NULL, latency_ms=NULL, updated_at=now() WHERE id=$1`,
-    [deviceId, now],
-  );
-  await query('INSERT INTO device_metrics(device_id, ts, up) VALUES ($1,$2,FALSE) ON CONFLICT DO NOTHING', [deviceId, now]);
-}
-
 /** Link a device to a location by matching sysLocation; auto-creates the site if new. */
 export async function resolveLocationId(sysLocation: string | null): Promise<number | null> {
   const loc = sysLocation?.trim();
@@ -206,10 +198,30 @@ export interface PollResult {
   txBps?: number | null;
   latencyMs?: number;
   interfaces?: number;
+  mode?: 'snmp' | 'reachability';
+  snmp?: boolean;
   error?: string;
 }
 
-/** Poll one device: system, CPU, memory and interface counters; store time-series. */
+/** Record a reachability-only result (no SNMP data). */
+async function recordReachability(deviceId: string, r: Reachability, snmpReachable: boolean | null) {
+  const now = new Date();
+  await query(
+    `UPDATE devices SET status=$2, latency_ms=$3, reach_method=$4, snmp_reachable=$5, last_polled_at=$6,
+            last_seen_at=CASE WHEN $2='up' THEN $6 ELSE last_seen_at END,
+            rx_bps=CASE WHEN $2='up' THEN rx_bps END, tx_bps=CASE WHEN $2='up' THEN tx_bps END, updated_at=now()
+      WHERE id=$1`,
+    [deviceId, r.up ? 'up' : 'down', r.rttMs, r.method, snmpReachable, now],
+  );
+  await query('INSERT INTO device_metrics(device_id, ts, latency_ms, up) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING', [
+    deviceId, now, r.rttMs, r.up,
+  ]);
+}
+
+/**
+ * Poll one device. Reachability (ping, TCP fallback) decides up/down; SNMP, when configured,
+ * adds CPU, memory and interface data. A device that pings but ignores SNMP stays "up".
+ */
 export async function pollDevice(deviceId: string, credOverride?: SnmpCredential): Promise<PollResult> {
   const { rows } = await query<{ ip: string; credential_id: number | null; location_id: number | null; snmp_enabled: boolean }>(
     'SELECT host(ip) AS ip, credential_id, location_id, snmp_enabled FROM devices WHERE id=$1',
@@ -217,9 +229,23 @@ export async function pollDevice(deviceId: string, credOverride?: SnmpCredential
   );
   const dev = rows[0];
   if (!dev) return { deviceId, up: false, error: 'not found' };
-  const cred = credOverride ?? (dev.credential_id ? await getCredential(dev.credential_id) : null);
-  if (!dev.snmp_enabled || !dev.credential_id) return { deviceId, up: false, error: 'no SNMP credential assigned' };
-  if (!cred) return { deviceId, up: false, error: 'the assigned SNMP credential cannot be decrypted (APP_ENCRYPTION_KEY changed); re-enter its secret' };
+  const reachP = checkReachability(dev.ip);
+
+  const wantsSnmp = !!credOverride || (dev.snmp_enabled && !!dev.credential_id);
+  const cred = credOverride ?? (wantsSnmp && dev.credential_id ? await getCredential(dev.credential_id) : null);
+  if (!wantsSnmp || !cred) {
+    const r = await reachP;
+    await recordReachability(deviceId, r, null);
+    return {
+      deviceId,
+      up: r.up,
+      latencyMs: r.rttMs ?? undefined,
+      mode: 'reachability',
+      error: wantsSnmp
+        ? 'the assigned SNMP credential cannot be decrypted (APP_ENCRYPTION_KEY changed); re-enter its secret'
+        : r.up ? undefined : 'no reply to ping or TCP probes',
+    };
+  }
 
   const s = new SnmpSession(dev.ip, cred);
   try {
@@ -228,8 +254,13 @@ export async function pollDevice(deviceId: string, credOverride?: SnmpCredential
     try {
       sys = await readSystem(s);
     } catch (err) {
-      await markDown(deviceId);
-      return { deviceId, up: false, error: isTimeout(err) ? 'timeout' : (err as Error).message };
+      const r = await reachP;
+      await recordReachability(deviceId, r, r.up ? false : null);
+      const why = isTimeout(err) ? 'timeout' : (err as Error).message;
+      return r.up
+        ? { deviceId, up: true, latencyMs: r.rttMs ?? undefined, mode: 'reachability', snmp: false,
+            error: `online (${r.method} ${r.rttMs} ms) but not answering SNMP (${why}): SNMP is disabled on the device, the credential is wrong, or UDP 161 is blocked` }
+        : { deviceId, up: false, error: `no reply to ping, TCP or SNMP (${why})` };
     }
     const latencyMs = Math.round((performance.now() - t0) * 10) / 10;
 
@@ -319,7 +350,7 @@ export async function pollDevice(deviceId: string, credOverride?: SnmpCredential
         `UPDATE devices SET status='up', sys_name=$2, sys_descr=$3, sys_object_id=$4, sys_contact=$5, sys_location=$6,
                 hostname=COALESCE(hostname, $2), vendor=COALESCE($7, vendor),
                 device_type=CASE WHEN device_type='unknown' THEN $8 ELSE device_type END,
-                uptime_seconds=$9, cpu_pct=$10, mem_pct=$11, rx_bps=$12, tx_bps=$13, latency_ms=$14,
+                snmp_reachable=TRUE, reach_method='snmp', uptime_seconds=$9, cpu_pct=$10, mem_pct=$11, rx_bps=$12, tx_bps=$13, latency_ms=$14,
                 location_id=$15, credential_id=COALESCE(credential_id, $16),
                 last_polled_at=$17, last_seen_at=$17, updated_at=now()
           WHERE id=$1`,
@@ -329,7 +360,8 @@ export async function pollDevice(deviceId: string, credOverride?: SnmpCredential
         ],
       );
       await client.query('COMMIT');
-      return { deviceId, up: true, cpu, memPct, rxBps: rx, txBps: tx, latencyMs, interfaces: ifaces.length };
+      void reachP.catch(() => {});
+      return { deviceId, up: true, mode: 'snmp', snmp: true, cpu, memPct, rxBps: rx, txBps: tx, latencyMs, interfaces: ifaces.length };
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -356,7 +388,7 @@ export async function pollAll() {
   const started = Date.now();
   try {
     const { rows } = await query<{ id: string }>(
-      'SELECT id FROM devices WHERE snmp_enabled AND credential_id IS NOT NULL ORDER BY last_polled_at NULLS FIRST',
+      'SELECT id FROM devices ORDER BY last_polled_at NULLS FIRST',
     );
     let up = 0;
     await mapLimit(rows, config.POLL_CONCURRENCY, async ({ id }) => {
