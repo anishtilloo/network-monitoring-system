@@ -58,8 +58,28 @@ The backend loads `backend/.env` (see `backend/.env.example`), which points at t
 - Targets can be CIDR blocks (`10.0.0.0/24`), ranges (`10.0.0.10-10.0.0.80` or `10.0.0.10-80`) or single IPs. Up to `DISCOVERY_MAX_HOSTS` (4096) hosts per scan.
 - **Credential profiles** for SNMP v1, v2c and **v3** (MD5/SHA/SHA-256/SHA-512 auth, DES/AES/AES-256 privacy). They are tried in the order you choose. Secrets are **AES-256-GCM encrypted at rest** and never sent back to the browser.
 - Reads the system group (`sysName`, `sysDescr`, `sysObjectID`, `sysLocation`, `sysContact`, uptime) and classifies **vendor** (from the IANA enterprise number) and **device type** (router/switch/firewall/server/AP/printer/storage).
-- **ARP harvesting**: walks `ipNetToMediaTable` on every responding device to find neighbours. New neighbour IPs are probed with SNMP too; hosts without SNMP are still added to inventory as *unmanaged*, with their MAC address.
+- **Neighbour harvesting**: reads the ARP and routing tables of every responding device (see *Neighbour tables* below) to find neighbours. New neighbour IPs are probed with SNMP too; hosts without SNMP are still added to inventory as *unmanaged*, with their MAC address.
 - Runs in the background with bounded concurrency, live progress, and cancel. Every discovered device gets an immediate first poll.
+
+#### Automatic (continuous) discovery
+- **Seeds** are probed first, even outside the allowed ranges, and are always added. Set them on the Discovery page.
+- **Neighbour tables**: both ARP tables (`ipNetToMediaTable`, `ipNetToPhysicalTable`) and both routing tables (`ipRouteTable`, `inetCidrRouteTable`) are read. The spread follows routers up to `max hops` (default 3). Route tables are read up to 10,000 rows and ARP tables up to 20,000 rows per device; the job note says when a table was cut short.
+- **One device per router**: a router's own interface addresses (`ipAddrTable`, e.g. SVIs and loopbacks) are recognised and not added as separate devices.
+- **Reachability**: up to 3 ping attempts, then extra TCP ports (RDP, WinRM, printers, cameras and similar). This applies to discovery only. The 60 s poller is unchanged.
+- **Background runs**: passive every 15 min (reads neighbour tables only) and active every 120 min (re-sweeps the **Scan ranges** list). Both are **off until you save settings** with at least one allowed subnet and one readable credential. Set `ENABLE_BACKGROUND_DISCOVERY=false` to disable them entirely.
+- **Allowed subnets**: inside them, everything found is added, including ping-only and ARP-only devices. Outside them, routers are read for their neighbours but not added. A large allowed subnet such as `10.0.0.0/8` is only a filter and is never expanded.
+- **Excluded ranges** are skipped everywhere, except IPs you type individually as a manual-scan target or seed. IPs that come from a CIDR or range target are still skipped, and so are ignored IPs.
+- **Ignored IPs**: deleting a device puts its IP on the ignored list, and it is not re-added until you click **Stop ignoring** on the Discovery page, or type that single IP as a manual-scan target or seed (finding it removes it from the list).
+- **Names**: reverse DNS names fill in hostnames, with optional DNS servers.
+- **Permission** `discovery:configure` controls who can change these settings and the ignored list. Administrator has it automatically. On an existing install, grant it to the Network Operator role by hand in Admin -> Roles.
+
+#### Checking it on a real network
+1. Set the seeds to your core router / L3 switch, and the allowed subnets to your LAN ranges. Scan ranges are optional for passive runs but needed for active sweeps. Save.
+2. Run a passive discovery.
+3. Compare the device count with the earlier 10-12.
+4. If a router's ARP or route tables come back empty, capture these two walks and keep the output for a parser fixture:
+   - `snmpwalk -v2c -c <community> <router> 1.3.6.1.2.1.4.35.1.4`
+   - `snmpwalk -v2c -c <community> <router> 1.3.6.1.2.1.4.24.7.1.7`
 
 ### Monitoring
 Every device is polled every `POLL_INTERVAL_SECONDS`:

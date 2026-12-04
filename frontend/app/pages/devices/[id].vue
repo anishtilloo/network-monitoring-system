@@ -110,7 +110,7 @@ async function saveEdit() {
   }
 }
 async function remove() {
-  if (!confirm(`Delete ${deviceName(device.value)} and all of its metrics?`)) return;
+  if (!confirm(`Delete ${deviceName(device.value)} and all of its metrics? Automatic discovery will ignore ${device.value.ip} until you stop ignoring it on the Discovery page.`)) return;
   await api(`/api/devices/${id}`, { method: 'DELETE' });
   await navigateTo('/devices');
 }

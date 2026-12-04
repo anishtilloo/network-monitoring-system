@@ -7,22 +7,31 @@ const auth = useAuth();
 
 const credentials = ref<any[]>([]);
 const jobs = ref<any[]>([]);
+const triggerFilter = ref('');
 const selectedJob = ref<any>(null);
 
 async function loadCreds() {
   credentials.value = await api('/api/discovery/credentials');
 }
 async function loadJobs() {
-  jobs.value = await api('/api/discovery/jobs');
+  jobs.value = await api(`/api/discovery/jobs${triggerFilter.value ? '?trigger=' + triggerFilter.value : ''}`);
   if (selectedJob.value) selectedJob.value = await api(`/api/discovery/jobs/${selectedJob.value.id}`);
 }
-const anyRunning = computed(() => jobs.value.some((j) => j.status === 'running' || j.status === 'queued'));
+watch(triggerFilter, loadJobs);
+// Background runs report through the settings card; a filtered list may hide a running job, so the
+// card's flag counts too, and the list also refreshes every 10 s regardless.
+const backgroundRunning = ref(false);
+const anyRunning = computed(() => backgroundRunning.value || jobs.value.some((j) => j.status === 'running' || j.status === 'queued'));
 
 let timer: ReturnType<typeof setInterval>;
+let ticks = 0;
 onMounted(async () => {
   await Promise.all([loadCreds(), loadJobs()]);
   if (jobs.value[0]) openJob(jobs.value[0]);
-  timer = setInterval(() => anyRunning.value && loadJobs(), 2000);
+  timer = setInterval(() => {
+    ticks++;
+    if (anyRunning.value || ticks % 5 === 0) loadJobs().catch(() => {});
+  }, 2000);
 });
 onBeforeUnmount(() => clearInterval(timer));
 
@@ -31,7 +40,7 @@ async function openJob(j: any) {
 }
 
 // ---------- new scan ----------
-const scan = reactive({ targets: '', credentialIds: [] as number[], harvestArp: true, pingSweep: true });
+const scan = reactive({ targets: '', seeds: '', maxHops: 3, credentialIds: [] as number[], harvestArp: true, pingSweep: true });
 const scanError = ref('');
 const starting = ref(false);
 watch(credentials, (c) => {
@@ -41,13 +50,16 @@ async function startScan() {
   scanError.value = '';
   starting.value = true;
   try {
-    const targets = scan.targets
-      .split(/[\n,]+/)
-      .map((t) => t.trim())
-      .filter(Boolean);
+    const lines = (v: string) => v.split(/[\n,]+/).map((t) => t.trim()).filter(Boolean);
+    const targets = lines(scan.targets);
+    const seeds = lines(scan.seeds);
+    if (!targets.length && !seeds.length) {
+      scanError.value = 'Enter at least one target or seed device';
+      return;
+    }
     const j = await api('/api/discovery/jobs', {
       method: 'POST',
-      body: { targets, credentialIds: scan.credentialIds, harvestArp: scan.harvestArp, pingSweep: scan.pingSweep },
+      body: { targets, seeds, maxHops: Number(scan.maxHops), credentialIds: scan.credentialIds, harvestArp: scan.harvestArp, pingSweep: scan.pingSweep },
     });
     await loadJobs();
     await openJob(j);
@@ -57,11 +69,19 @@ async function startScan() {
     starting.value = false;
   }
 }
+const jobError = ref('');
 async function cancel(j: any) {
-  await api(`/api/discovery/jobs/${j.id}/cancel`, { method: 'POST' });
-  await loadJobs();
+  jobError.value = '';
+  try {
+    await api(`/api/discovery/jobs/${j.id}/cancel`, { method: 'POST' });
+    await loadJobs();
+  } catch (e) {
+    jobError.value = `Could not cancel the scan: ${apiError(e)}`;
+  }
 }
 const pct = (j: any) => (j.total_hosts ? Math.round((j.scanned_hosts / j.total_hosts) * 100) : 0);
+const triggerLabel = (t: string) => ({ manual: 'Manual', passive: 'Passive', active: 'Active' })[t] ?? t;
+const triggerBadge = (t: string) => ({ passive: 'accent', active: 'ok' })[t] ?? '';
 const jobBadge = (s: string) => ({ completed: 'ok', running: 'accent', queued: 'accent', failed: 'crit', cancelled: 'warn' })[s] ?? '';
 
 // ---------- credential profiles ----------
@@ -141,13 +161,24 @@ async function runTest() {
 
     <div class="grid" style="grid-template-columns: minmax(0, 380px) minmax(0, 1fr); align-items: start" id="disc-grid">
       <div class="stack">
+        <AutoDiscoveryCard :credentials="credentials" @changed="loadJobs" @running="(v) => (backgroundRunning = v)" />
+
         <form v-if="auth.can('discovery:run')" class="card" @submit.prevent="startScan">
           <div class="card-head"><h3>New scan</h3></div>
           <div class="card-body stack" style="gap: 14px">
             <label class="field">
               <span>Targets</span>
-              <textarea v-model="scan.targets" class="input" rows="4" placeholder="192.168.1.0/24&#10;10.10.0.1-10.10.0.50&#10;172.16.5.10" required />
-              <span class="hint">CIDR blocks, ranges or single IPs — one per line.</span>
+              <textarea v-model="scan.targets" class="input" rows="4" placeholder="192.168.1.0/24&#10;10.10.0.1-10.10.0.50&#10;172.16.5.10" />
+              <span class="hint">CIDR blocks, ranges or single IPs — one per line. Optional if you give seed devices.</span>
+            </label>
+            <label class="field">
+              <span>Seed devices</span>
+              <textarea v-model="scan.seeds" class="input" rows="2" placeholder="10.0.0.1" />
+              <span class="hint">Routers or switches whose ARP and routing tables are followed to find more hosts — one IPv4 per line.</span>
+            </label>
+            <label class="field">
+              <span>Max hops</span>
+              <input v-model.number="scan.maxHops" class="input" type="number" min="0" max="5" />
             </label>
             <div class="field">
               <span>Credential profiles (tried in order)</span>
@@ -201,12 +232,22 @@ async function runTest() {
 
       <div class="stack">
         <div class="card">
-          <div class="card-head"><h3>Scan history</h3></div>
+          <div class="card-head">
+            <h3>Scan history</h3>
+            <select v-model="triggerFilter" class="select" style="width: auto">
+              <option value="">All triggers</option>
+              <option value="manual">Manual</option>
+              <option value="passive">Passive</option>
+              <option value="active">Active</option>
+            </select>
+          </div>
+          <div v-if="jobError" class="error-box" style="margin: 12px 16px 0">{{ jobError }}</div>
           <div class="table-wrap" style="margin-top: 8px">
             <table class="table">
               <thead>
                 <tr>
                   <th>Started</th>
+                  <th>Trigger</th>
                   <th>Targets</th>
                   <th>Status</th>
                   <th style="width: 180px">Progress</th>
@@ -218,7 +259,8 @@ async function runTest() {
               <tbody>
                 <tr v-for="j in jobs" :key="j.id" class="click" :style="selectedJob?.id === j.id ? 'background: var(--surface-2)' : ''" @click="openJob(j)">
                   <td class="small">{{ formatDateTime(j.created_at) }}<div class="muted">{{ j.created_by_email }}</div></td>
-                  <td class="mono small truncate" style="max-width: 200px">{{ j.targets.join(', ') }}</td>
+                  <td><span class="badge" :class="triggerBadge(j.trigger)">{{ triggerLabel(j.trigger) }}</span></td>
+                  <td class="mono small truncate" style="max-width: 200px">{{ [...j.targets, ...(j.seeds ?? [])].join(', ') || '—' }}</td>
                   <td><span class="badge" :class="jobBadge(j.status)">{{ j.status }}</span></td>
                   <td>
                     <div class="progress"><div :style="{ width: pct(j) + '%' }" /></div>
@@ -243,6 +285,7 @@ async function runTest() {
             <h3>Results</h3>
             <span class="small muted">{{ selectedJob.results.length }} hosts</span>
           </div>
+          <div v-if="selectedJob.note" class="small muted" style="margin: 12px 16px 0">{{ selectedJob.note }}</div>
           <div v-if="selectedJob.error" class="error-box" style="margin: 12px 16px 0">{{ selectedJob.error }}</div>
           <div class="table-wrap" style="margin-top: 8px; max-height: 480px">
             <table class="table">

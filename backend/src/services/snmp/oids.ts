@@ -49,7 +49,11 @@ export const OID = {
   ciscoMemoryPoolFree: '1.3.6.1.4.1.9.9.48.1.1.1.6',
 
   // IP-MIB ARP cache (index: ifIndex.a.b.c.d -> MAC)
+  ipAdEntAddr: '1.3.6.1.2.1.4.20.1.1', // the device's own IPv4 addresses (index = address)
   ipNetToMediaPhysAddress: '1.3.6.1.2.1.4.22.1.2',
+  ipNetToPhysicalPhysAddress: '1.3.6.1.2.1.4.35.1.4',
+  ipRouteNextHop: '1.3.6.1.2.1.4.21.1.7',
+  inetCidrRouteNextHop: '1.3.6.1.2.1.4.24.7.1.7',
 } as const;
 
 /** IANA enterprise numbers -> vendor name (prefix 1.3.6.1.4.1.<n>) */

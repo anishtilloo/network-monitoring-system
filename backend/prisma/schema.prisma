@@ -173,6 +173,8 @@ model Device {
   snmp_reachable    Boolean?
   /// icmp | tcp | snmp
   reach_method      String?
+  /// reverse-DNS name resolved by automatic discovery
+  dns_name          String?
   credential        SnmpCredential?   @relation(fields: [credential_id], references: [id], onDelete: SetNull, onUpdate: NoAction)
   location          Location?         @relation(fields: [location_id], references: [id], onDelete: SetNull, onUpdate: NoAction)
   interfaces        Interface[]
@@ -264,10 +266,53 @@ model DiscoveryJob {
   finished_at    DateTime?         @db.Timestamptz(6)
   created_at     DateTime          @default(now()) @db.Timestamptz(6)
   ping_sweep     Boolean           @default(true)
+  /// 'manual' | 'passive' | 'active' (CHECK constraint in the migration)
+  trigger        String            @default("manual")
+  seeds          String[]          @default([])
+  max_hops       Int               @default(3)
+  note           String?
   creator        User?             @relation(fields: [created_by], references: [id], onDelete: SetNull, onUpdate: NoAction)
   results        DiscoveryResult[]
 
   @@map("discovery_jobs")
+}
+
+/// Singleton row (id = 1) holding the continuous-discovery configuration
+model DiscoverySettings {
+  id                   Int       @id @default(1)
+  passive_enabled      Boolean   @default(false)
+  passive_interval_min Int       @default(15)
+  active_enabled       Boolean   @default(false)
+  active_interval_min  Int       @default(120)
+  allowed_subnets      String[]  @default([])
+  scan_ranges          String[]  @default([])
+  seed_ips             String[]  @default([])
+  excluded_ranges      String[]  @default([])
+  /// order = try order; empty = all profiles by id
+  credential_ids       Int[]     @default([])
+  max_hops             Int       @default(3)
+  resolve_dns          Boolean   @default(true)
+  /// IPv4 resolvers; empty = host resolver
+  dns_servers          String[]  @default([])
+  last_passive_at      DateTime? @db.Timestamptz(6)
+  last_active_at       DateTime? @db.Timestamptz(6)
+  updated_at           DateTime  @default(now()) @db.Timestamptz(6)
+  updated_by           String?   @db.Uuid
+
+  @@map("discovery_settings")
+}
+
+/// IPs that automatic discovery must not (re)create as devices
+model DiscoveryIgnoredIp {
+  ip           String   @id @db.Inet
+  /// 'deleted' | 'manual'
+  reason       String   @default("deleted")
+  /// device name at deletion time, for the UI
+  device_label String?
+  created_at   DateTime @default(now()) @db.Timestamptz(6)
+  created_by   String?  @db.Uuid
+
+  @@map("discovery_ignored_ips")
 }
 
 model DiscoveryResult {

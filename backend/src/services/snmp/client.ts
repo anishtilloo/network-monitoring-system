@@ -94,8 +94,11 @@ export class SnmpSession {
     }
   }
 
-  /** Walk an OID subtree. Returns map of index-suffix -> value. */
-  subtree(baseOid: string, maxRepetitions = 20): Promise<Map<string, snmp.VarbindValue>> {
+  /**
+   * Walk an OID subtree. Returns map of index-suffix -> value. With `maxRows`, the walk stops once
+   * that many rows are collected (net-snmp ends a subtree walk when the feed callback returns true).
+   */
+  subtree(baseOid: string, maxRepetitions = 20, maxRows = Infinity): Promise<Map<string, snmp.VarbindValue>> {
     return new Promise((resolve) => {
       const out = new Map<string, snmp.VarbindValue>();
       this.session.subtree(
@@ -103,9 +106,11 @@ export class SnmpSession {
         maxRepetitions,
         (varbinds) => {
           for (const vb of varbinds) {
+            if (out.size >= maxRows) return true;
             if (snmp.isVarbindError(vb)) continue;
             out.set(vb.oid.slice(baseOid.length + 1), vb.value);
           }
+          return out.size >= maxRows;
         },
         // A missing subtree (or timeout) is treated as empty; callers decide on fallbacks
         () => resolve(out),

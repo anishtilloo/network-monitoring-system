@@ -36,6 +36,7 @@ const deviceSelect = {
   last_polled_at: true,
   last_seen_at: true,
   discovered_via: true,
+  dns_name: true,
   location_id: true,
   location: { select: { name: true } },
   credential_id: true,
@@ -78,12 +79,12 @@ router.get('/', requirePermission(P.DEVICES_READ), async (req, res) => {
     }),
     req.query,
   );
-  const like = (field: 'hostname' | 'display_name' | 'vendor' | 'sys_descr' | 'mac_address') =>
+  const like = (field: 'hostname' | 'display_name' | 'vendor' | 'sys_descr' | 'mac_address' | 'dns_name') =>
     ({ [field]: { contains: q.search, mode: 'insensitive' } }) as Prisma.DeviceWhereInput;
   const devices = await prisma.device.findMany({
     where: {
       OR: q.search
-        ? [{ ip: { contains: q.search } }, like('hostname'), like('display_name'), like('vendor'), like('sys_descr'), like('mac_address')]
+        ? [{ ip: { contains: q.search } }, like('hostname'), like('display_name'), like('vendor'), like('sys_descr'), like('mac_address'), like('dns_name')]
         : undefined,
       status: q.status,
       device_type: q.type,
@@ -196,7 +197,19 @@ router.delete('/:id', requirePermission(P.DEVICES_DELETE), async (req, res) => {
   const { id } = parse(uuidParam, req.params);
   let ip: string;
   try {
-    ({ ip } = await prisma.device.delete({ where: { id }, select: { ip: true } }));
+    ip = await prisma.$transaction(async (tx) => {
+      const d = await tx.device.delete({
+        where: { id },
+        select: { ip: true, display_name: true, hostname: true, sys_name: true },
+      });
+      const device_label = d.display_name ?? d.hostname ?? d.sys_name ?? null;
+      await tx.discoveryIgnoredIp.upsert({
+        where: { ip: d.ip },
+        create: { ip: d.ip, reason: 'deleted', device_label, created_by: req.user!.id },
+        update: { reason: 'deleted', device_label, created_by: req.user!.id },
+      });
+      return d.ip;
+    });
   } catch (e) {
     if (isNotFound(e)) throw notFound('Device');
     throw e;

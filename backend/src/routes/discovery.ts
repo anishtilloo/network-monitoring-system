@@ -8,6 +8,8 @@ import { P } from '../rbac/permissions.js';
 import { audit } from '../services/audit.js';
 import { getCredential, tryDecryptSecret, UNREADABLE_HINT } from '../services/credentials.js';
 import { cancelJob, isJobActive, runDiscoveryJob } from '../services/discovery.js';
+import { cancelBackground, getSchedulerState, refreshSchedulerSettings, triggerNow } from '../services/discovery-engine/scheduler.js';
+import { getSettings, resolveCredentials, saveSettings, settingsSchema, settingsWarnings, toApi, validateSettings } from '../services/discovery-engine/settings.js';
 import { readSystem } from '../services/poller.js';
 import { SnmpSession, isTimeout, type SnmpSecret } from '../services/snmp/client.js';
 import { expandTargets } from '../utils/cidr.js';
@@ -137,8 +139,12 @@ router.post('/credentials/:id/test', requirePermission(P.DISCOVERY_RUN), async (
 
 // ---------------- Discovery jobs ----------------
 
-router.get('/jobs', requirePermission(P.DISCOVERY_READ), async (_req, res) => {
+const jobsQuery = z.object({ trigger: z.enum(['manual', 'passive', 'active']).optional() });
+
+router.get('/jobs', requirePermission(P.DISCOVERY_READ), async (req, res) => {
+  const { trigger } = parse(jobsQuery, req.query);
   const jobs = await prisma.discoveryJob.findMany({
+    where: trigger ? { trigger } : undefined,
     include: { creator: { select: { email: true } } },
     orderBy: { created_at: 'desc' },
     take: 50,
@@ -181,27 +187,32 @@ router.get('/jobs/:id', requirePermission(P.DISCOVERY_READ), async (req, res) =>
 router.post('/jobs', requirePermission(P.DISCOVERY_RUN), async (req, res) => {
   const b = parse(
     z.object({
-      targets: z.array(z.string().min(1)).min(1).max(32),
+      targets: z.array(z.string().min(1)).max(32).default([]),
+      seeds: z.array(z.string().refine((v) => net.isIPv4(v), 'Each seed must be an IPv4 address')).max(32).default([]),
+      maxHops: z.number().int().min(0).max(5).default(3),
       credentialIds: z.array(z.number().int()).min(1),
       harvestArp: z.boolean().default(true),
       pingSweep: z.boolean().default(true),
-    }),
+    }).refine((v) => v.targets.length > 0 || v.seeds.length > 0, { message: 'Enter at least one target or seed device', path: ['targets'] }),
     req.body,
   );
   let hosts: number;
   try {
-    hosts = expandTargets(b.targets, config.DISCOVERY_MAX_HOSTS).length;
+    hosts = new Set([...expandTargets(b.targets, config.DISCOVERY_MAX_HOSTS), ...b.seeds]).size;
   } catch (e) {
     throw badRequest((e as Error).message);
   }
   if (!hosts) throw badRequest('No hosts to scan');
 
-  const running = await prisma.discoveryJob.count({ where: { status: { in: ['queued', 'running'] } } });
+  const running = await prisma.discoveryJob.count({ where: { status: { in: ['queued', 'running'] }, trigger: 'manual' } });
   if (running >= 2) throw conflict('Two discovery scans are already running; wait for one to finish');
 
   const job = await prisma.discoveryJob.create({
     data: {
       targets: b.targets,
+      seeds: b.seeds,
+      max_hops: b.maxHops,
+      trigger: 'manual',
       credential_ids: b.credentialIds,
       harvest_arp: b.harvestArp,
       ping_sweep: b.pingSweep,
@@ -217,10 +228,75 @@ router.post('/jobs', requirePermission(P.DISCOVERY_RUN), async (req, res) => {
 
 router.post('/jobs/:id/cancel', requirePermission(P.DISCOVERY_RUN), async (req, res) => {
   const { id } = parse(uuidParam, req.params);
-  if (!isJobActive(id)) throw badRequest('Job is not running');
-  cancelJob(id);
+  // Manual jobs first, then a passive/active background run (R17)
+  if (isJobActive(id)) cancelJob(id);
+  else if (!cancelBackground(id)) throw badRequest('Job is not running');
   await audit(req, 'discovery.cancel', 'discovery_job', id);
   res.status(202).json({ ok: true });
+});
+
+// ---------------- Automatic discovery settings ----------------
+
+router.get('/settings', requirePermission(P.DISCOVERY_READ), async (_req, res) => {
+  const row = await getSettings();
+  refreshSchedulerSettings(row);
+  const { creds } = await resolveCredentials(row.credential_ids);
+  const api = toApi(row);
+  res.json({ ...api, ...getSchedulerState(), readableCredentialCount: creds.length, warnings: settingsWarnings(api) });
+});
+
+router.put('/settings', requirePermission(P.DISCOVERY_CONFIGURE), async (req, res) => {
+  const body = parse(settingsSchema, req.body);
+  const { creds } = await resolveCredentials(body.credentialIds);
+  const errors = validateSettings(body, creds.length);
+  if (errors.length) throw badRequest('Invalid discovery settings', errors);
+  const row = await saveSettings(body, req.user!.id);
+  refreshSchedulerSettings(row);
+  await audit(req, 'discovery.settings', 'discovery_settings', '1', body);
+  const api = toApi(row);
+  res.json({ ...api, ...getSchedulerState(), readableCredentialCount: creds.length, warnings: settingsWarnings(api) });
+});
+
+/** "Run now" for a background kind; works whether or not that loop is switched on. */
+router.post('/settings/run', requirePermission(P.DISCOVERY_RUN), async (req, res) => {
+  const { kind } = parse(z.object({ kind: z.enum(['passive', 'active']) }), req.body);
+  const row = await getSettings();
+  if (!row.allowed_subnets.length) throw badRequest('Add at least one allowed subnet before running automatic discovery');
+  if (!triggerNow(kind)) throw conflict(`A ${kind} run is already in progress`);
+  await audit(req, 'discovery.run', 'discovery_settings', '1', { kind });
+  res.status(202).json({ ok: true, kind, ...getSchedulerState() });
+});
+
+// ---------------- Ignored IPs ----------------
+
+router.get('/ignored', requirePermission(P.DISCOVERY_READ), async (_req, res) => {
+  const rows = await prisma.discoveryIgnoredIp.findMany({ orderBy: { created_at: 'desc' } });
+  res.json(rows);
+});
+
+router.post('/ignored', requirePermission(P.DISCOVERY_CONFIGURE), async (req, res) => {
+  const b = parse(
+    z.object({
+      ip: z.string().refine((v) => net.isIPv4(v), 'Must be an IPv4 address'),
+      reason: z.string().trim().min(1).max(40).default('manual'),
+    }),
+    req.body,
+  );
+  const row = await prisma.discoveryIgnoredIp.upsert({
+    where: { ip: b.ip },
+    create: { ip: b.ip, reason: b.reason, created_by: req.user!.id },
+    update: { reason: b.reason },
+  });
+  await audit(req, 'discovery.ignore', 'discovery_ignored_ip', b.ip, b);
+  res.status(201).json(row);
+});
+
+router.delete('/ignored/:ip', requirePermission(P.DISCOVERY_CONFIGURE), async (req, res) => {
+  const { ip } = parse(z.object({ ip: z.string().refine((v) => net.isIPv4(v), 'Must be an IPv4 address') }), req.params);
+  const { count } = await prisma.discoveryIgnoredIp.deleteMany({ where: { ip } });
+  if (!count) throw notFound('Ignored IP');
+  await audit(req, 'discovery.unignore', 'discovery_ignored_ip', ip);
+  res.status(204).end();
 });
 
 export default router;

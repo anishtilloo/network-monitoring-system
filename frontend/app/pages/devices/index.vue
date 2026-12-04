@@ -17,10 +17,15 @@ const filters = reactive({
   status: (route.query.status as string) ?? '',
   type: (route.query.type as string) ?? '',
   locationId: (route.query.locationId as string) ?? '',
+  source: (route.query.source as string) ?? '',
 });
 
 async function load() {
-  const qs = new URLSearchParams(Object.entries(filters).filter(([, v]) => v) as [string, string][]).toString();
+  const { source, ...rest } = filters;
+  const params = new URLSearchParams(Object.entries(rest).filter(([, v]) => v) as [string, string][]);
+  if (source === 'snmp') params.set('managed', 'true');
+  else if (source === 'non-snmp') params.set('managed', 'false');
+  const qs = params.toString();
   devices.value = await api(`/api/devices${qs ? '?' + qs : ''}`);
   loading.value = false;
 }
@@ -112,6 +117,11 @@ async function addDevice() {
         <select v-model="filters.type" class="select">
           <option value="">All types</option>
           <option v-for="(label, k) in DEVICE_TYPE_LABEL" :key="k" :value="k">{{ label }}</option>
+        </select>
+        <select v-model="filters.source" class="select">
+          <option value="">All sources</option>
+          <option value="snmp">SNMP</option>
+          <option value="non-snmp">Non-SNMP</option>
         </select>
         <select v-if="locations.length" v-model="filters.locationId" class="select">
           <option value="">All locations</option>

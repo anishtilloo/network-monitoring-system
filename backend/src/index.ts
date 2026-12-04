@@ -8,6 +8,7 @@ import { prisma } from './db/prisma.js';
 import { runMigrations, seed } from './db/migrate.js';
 import { authenticate } from './middleware/auth.js';
 import { recoverStaleJobs } from './services/discovery.js';
+import { startDiscoveryScheduler, stopDiscoveryScheduler } from './services/discovery-engine/scheduler.js';
 import { startPoller, stopPoller } from './services/poller.js';
 import { HttpError } from './utils/http.js';
 import { logger } from './utils/logger.js';
@@ -93,10 +94,12 @@ async function main() {
   await recoverStaleJobs();
   const server = app.listen(config.PORT, () => logger.info({ port: config.PORT }, 'EMS API listening'));
   if (config.ENABLE_POLLER) startPoller();
+  if (config.ENABLE_BACKGROUND_DISCOVERY) startDiscoveryScheduler();
 
   const shutdown = (signal: string) => {
     logger.info({ signal }, 'shutting down');
     stopPoller();
+    stopDiscoveryScheduler();
     server.close(() => void prisma.$disconnect().finally(() => process.exit(0)));
     setTimeout(() => process.exit(1), 10_000).unref();
   };

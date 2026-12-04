@@ -34,7 +34,9 @@ function icmpPing(ip: string, timeoutMs: number): Promise<number | null> {
   });
 }
 
-const TCP_PORTS = [80, 443, 22, 53, 445, 139, 8080, 62078 /* iOS lockdown */, 5353];
+export const DEFAULT_TCP_PORTS = [80, 443, 22, 53, 445, 139, 8080, 62078 /* iOS lockdown */, 5353];
+export const DISCOVERY_TCP_PORTS = [...DEFAULT_TCP_PORTS, 3389, 5985, 9100, 515, 631, 554, 8443, 23];
+export const DISCOVERY_REACH_OPTS = { timeoutMs: 1000, icmpAttempts: 3, ports: DISCOVERY_TCP_PORTS };
 
 function tcpProbe(ip: string, port: number, timeoutMs: number): Promise<number | null> {
   return new Promise((resolve) => {
@@ -50,14 +52,21 @@ function tcpProbe(ip: string, port: number, timeoutMs: number): Promise<number |
   });
 }
 
-export async function checkReachability(ip: string, opts: { timeoutMs?: number; tcpFallback?: boolean } = {}): Promise<Reachability> {
+export async function checkReachability(
+  ip: string,
+  opts: { timeoutMs?: number; tcpFallback?: boolean; icmpAttempts?: number; ports?: number[] } = {},
+): Promise<Reachability> {
   const timeoutMs = opts.timeoutMs ?? 1000;
-  const rtt = await icmpPing(ip, timeoutMs);
-  if (rtt != null) return { up: true, method: 'icmp', rttMs: rtt };
+  const attempts = opts.icmpAttempts ?? 1;
+  const ports = opts.ports ?? DEFAULT_TCP_PORTS;
+  for (let i = 0; i < attempts && pingUsable; i++) {
+    const rtt = await icmpPing(ip, timeoutMs);
+    if (rtt != null) return { up: true, method: 'icmp', rttMs: rtt };
+  }
   if (opts.tcpFallback === false) return { up: false, method: null, rttMs: null };
 
   // Race the TCP probes; first success wins
-  const results = await Promise.all(TCP_PORTS.map((p) => tcpProbe(ip, p, timeoutMs)));
+  const results = await Promise.all(ports.map((p) => tcpProbe(ip, p, timeoutMs)));
   const best = results.filter((r): r is number => r != null).sort((a, b) => a - b)[0];
   return best != null ? { up: true, method: 'tcp', rttMs: best } : { up: false, method: null, rttMs: null };
 }
